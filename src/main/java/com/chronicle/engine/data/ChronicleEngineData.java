@@ -18,6 +18,13 @@ public final class ChronicleEngineData {
     private static final Map<String, ShopSpec> SHOPS = new LinkedHashMap<>();
     private static final Map<String, WalletSpec> WALLET_CURRENCIES = new LinkedHashMap<>();
 
+    private static Map<String, QuestGroupSpec.Placement> placements = Map.of();
+
+    public static QuestGroupSpec.Placement placement(String id) {
+        QuestGroupSpec.Placement path = placements.get(id);
+        return path != null ? path : QuestGroupSpec.fallback("");
+    }
+
     private ChronicleEngineData() {
     }
 
@@ -25,6 +32,7 @@ public final class ChronicleEngineData {
         Map<ResourceLocation, JsonElement> combined = new LinkedHashMap<>(objects);
         combined.putAll(ChronicleEngineConfigDataLoader.load());
         Map<String, DialogueSpec> dialogues = new LinkedHashMap<>();
+        Map<String, QuestGroupSpec> groups = new LinkedHashMap<>();
         Map<String, QuestSpec> quests = new LinkedHashMap<>();
         Map<String, NpcSpec> npcs = new LinkedHashMap<>();
         Map<String, ShopSpec> shops = new LinkedHashMap<>();
@@ -40,6 +48,9 @@ public final class ChronicleEngineData {
                 if (path.startsWith("dialogues/")) {
                     DialogueSpec spec = DialogueSpec.parse(json);
                     dialogues.put(spec.id(), spec);
+                } else if (path.startsWith("groups/")) {
+                    QuestGroupSpec group = QuestGroupSpec.parse(json);
+                    groups.put(group.id(), group);
                 } else if (path.startsWith("quests/")) {
                     QuestSpec spec = QuestSpec.parse(json);
                     quests.put(spec.id(), spec);
@@ -62,6 +73,7 @@ public final class ChronicleEngineData {
             }
         }
 
+        placements = QuestGroupSpec.index(groups.values(), quests, ChronicleEngine.LOGGER::warn);
         DIALOGUES.clear();
         DIALOGUES.putAll(dialogues);
         QUESTS.clear();

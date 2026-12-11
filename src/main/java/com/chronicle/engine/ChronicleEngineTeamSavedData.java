@@ -122,10 +122,12 @@ public class ChronicleEngineTeamSavedData extends SavedData {
         public String name;
         public UUID owner;
         public boolean friendlyFire;
+        public long nextQuestRevision;
         public final Set<UUID> members = new LinkedHashSet<>();
         public final Set<UUID> admins = new LinkedHashSet<>();
         public final Set<UUID> pending = new LinkedHashSet<>();
         public final Set<UUID> blacklist = new LinkedHashSet<>();
+        public final Map<String, SyncedQuest> syncedQuests = new LinkedHashMap<>();
 
         public Team(UUID id, String name, UUID owner) {
             this.id = id;
@@ -149,6 +151,17 @@ public class ChronicleEngineTeamSavedData extends SavedData {
             team.admins.addAll(loadUuidSet(tag, "admins"));
             team.pending.addAll(loadUuidSet(tag, "pending"));
             team.blacklist.addAll(loadUuidSet(tag, "blacklist"));
+            team.nextQuestRevision = tag.getLong("nextQuestRevision");
+            ListTag syncedQuestList = tag.getList("syncedQuests", Tag.TAG_COMPOUND);
+            for (int i = 0; i < syncedQuestList.size(); i++) {
+                CompoundTag questTag = syncedQuestList.getCompound(i);
+                String questId = questTag.getString("questId");
+                SyncedQuest syncedQuest = SyncedQuest.load(questTag);
+                if (!questId.isBlank() && syncedQuest != null) {
+                    team.syncedQuests.put(questId, syncedQuest);
+                    team.nextQuestRevision = Math.max(team.nextQuestRevision, syncedQuest.revision);
+                }
+            }
             team.admins.remove(owner);
             team.pending.remove(owner);
             team.blacklist.remove(owner);
@@ -161,10 +174,55 @@ public class ChronicleEngineTeamSavedData extends SavedData {
             tag.putString("name", name);
             tag.putString("owner", owner.toString());
             tag.putBoolean("friendlyFire", friendlyFire);
+            tag.putLong("nextQuestRevision", nextQuestRevision);
             tag.put("members", saveUuidSet(members));
             tag.put("admins", saveUuidSet(admins));
             tag.put("pending", saveUuidSet(pending));
             tag.put("blacklist", saveUuidSet(blacklist));
+            ListTag syncedQuestList = new ListTag();
+            for (Map.Entry<String, SyncedQuest> entry : syncedQuests.entrySet()) {
+                CompoundTag questTag = entry.getValue().save();
+                questTag.putString("questId", entry.getKey());
+                syncedQuestList.add(questTag);
+            }
+            tag.put("syncedQuests", syncedQuestList);
+            return tag;
+        }
+    }
+
+    public static class SyncedQuest {
+        public final long revision;
+        public final UUID source;
+        public final CompoundTag state;
+        public final CompoundTag flags;
+
+        public SyncedQuest(long revision, UUID source, CompoundTag state, CompoundTag flags) {
+            this.revision = revision;
+            this.source = source;
+            this.state = state.copy();
+            this.flags = flags.copy();
+        }
+
+        static SyncedQuest load(CompoundTag tag) {
+            if (!tag.contains("state", Tag.TAG_COMPOUND)) {
+                return null;
+            }
+            return new SyncedQuest(
+                    tag.getLong("revision"),
+                    readUuid(tag, "source"),
+                    tag.getCompound("state"),
+                    tag.getCompound("flags")
+            );
+        }
+
+        CompoundTag save() {
+            CompoundTag tag = new CompoundTag();
+            tag.putLong("revision", revision);
+            if (source != null) {
+                tag.putString("source", source.toString());
+            }
+            tag.put("state", state.copy());
+            tag.put("flags", flags.copy());
             return tag;
         }
     }

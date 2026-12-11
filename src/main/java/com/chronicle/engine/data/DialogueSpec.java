@@ -26,7 +26,16 @@ public record DialogueSpec(String id, TextValue defaultNpc, String startNodeId, 
         return nodes.get(startNodeId);
     }
 
-    public record Node(String nodeId, TextValue text, List<ConditionalText> conditionalTexts, List<Choice> choices) {
+    public record Node(String nodeId, TextValue text, List<ConditionalText> conditionalTexts, List<Choice> choices, TextValue speaker) {
+        /** Preserve the constructor used by integrations and older data packs. */
+        public Node(String nodeId, TextValue text, List<ConditionalText> conditionalTexts, List<Choice> choices) {
+            this(nodeId, text, conditionalTexts, choices, TextValue.EMPTY);
+        }
+
+        public TextValue speakerOr(TextValue fallback) {
+            return speaker == null || speaker.plain().isBlank() ? fallback : speaker;
+        }
+
         public static Node parse(JsonObject json) {
             String nodeId = JsonUtil.string(json, "nodeId", "root");
             TextValue text = TextValue.parse(json.get("text"));
@@ -38,7 +47,7 @@ public record DialogueSpec(String id, TextValue defaultNpc, String startNodeId, 
             for (JsonObject choiceJson : JsonUtil.objects(json, "choices")) {
                 choices.add(Choice.parse(choiceJson));
             }
-            return new Node(nodeId, text, conditionalTexts, choices);
+            return new Node(nodeId, text, conditionalTexts, choices, TextValue.parse(json.get("speaker")));
         }
     }
 

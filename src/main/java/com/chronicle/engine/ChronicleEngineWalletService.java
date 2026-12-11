@@ -14,6 +14,8 @@ import net.minecraft.world.item.ItemStack;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Optional;
 
 public final class ChronicleEngineWalletService {
@@ -45,7 +47,7 @@ public final class ChronicleEngineWalletService {
 
     public static long balance(ServerPlayer player, String itemId) {
         WalletSpec currency = ChronicleEngineData.walletCurrencyByItem(itemId);
-        return balances(player).getLong(storageKey(currency, itemId));
+        return Math.max(0L, balances(player).getLong(storageKey(currency, itemId)));
     }
 
     public static long available(ServerPlayer player, String itemId) {
@@ -53,7 +55,9 @@ public final class ChronicleEngineWalletService {
         if (currency == null) {
             return ChronicleEngineItems.countItem(player, itemId);
         }
-        return balance(player, currency.itemId()) + countCurrencyItems(player, currency);
+        long stored = balance(player, currency.itemId());
+        long carried = countCurrencyItems(player, currency);
+        return stored > Long.MAX_VALUE - carried ? Long.MAX_VALUE : stored + carried;
     }
 
     public static boolean canPay(ServerPlayer player, String itemId, int count) {
@@ -78,11 +82,35 @@ public final class ChronicleEngineWalletService {
             return false;
         }
         long fromWallet = Math.min(balance(player, currency.itemId()), count);
+        int fromInventory = (int) (count - fromWallet);
+        // Inventory adapters may reject a transaction. Commit ALL physical
+        // aliases atomically before touching the wallet; failure costs nothing.
+        if (fromInventory > 0 && !removeCurrencyItems(player, currency, fromInventory)) {
+            return false;
+        }
         if (fromWallet > 0) {
             add(player, currency.itemId(), -fromWallet);
         }
-        int fromInventory = (int) (count - fromWallet);
-        return fromInventory <= 0 || removeCurrencyItems(player, currency, fromInventory);
+        return true;
+    }
+
+    /**
+     * Server-thread API for other mods to pay registered currency into a wallet.
+     * Returns false without mutation for an unknown currency, invalid amount,
+     * or overflow. Non-currency rewards must remain physical items.
+     */
+    public static boolean credit(ServerPlayer player, String itemId, long amount) {
+        WalletSpec currency = ChronicleEngineData.walletCurrencyByItem(itemId);
+        if (currency == null || amount <= 0 || player.getServer() == null
+                || !player.getServer().isSameThread()) {
+            return false;
+        }
+        long before = balance(player, currency.itemId());
+        if (before > Long.MAX_VALUE - amount) {
+            return false;
+        }
+        balances(player).putLong(storageKey(currency, itemId), before + amount);
+        return true;
     }
 
     public static void depositAll(ServerPlayer player) {
@@ -140,15 +168,19 @@ public final class ChronicleEngineWalletService {
     }
 
     private static long removeAllCurrency(ServerPlayer player, WalletSpec currency) {
-        long removed = 0L;
+        long amount = 0L;
+        Map<String, Integer> costs = new LinkedHashMap<>();
         for (String itemId : currency.itemIds()) {
-            removed += removeAllFrom(player.getInventory().items, itemId);
-            removed += removeAllFrom(player.getInventory().offhand, itemId);
+            int count = ChronicleEngineItems.countItem(player, itemId);
+            if (count > 0) {
+                costs.put(itemId, count);
+                amount += count;
+            }
         }
-        if (removed > 0) {
-            player.getInventory().setChanged();
-        }
-        return removed;
+        // The same registered inventory providers serve shops and external
+        // integrations. Never remove coins that cannot fit in the wallet.
+        if (amount <= 0 || balance(player, currency.itemId()) > Long.MAX_VALUE - amount) return 0L;
+        return ChronicleEngineItems.removeItems(player, costs) ? amount : 0L;
     }
 
     private static long countCurrencyItems(ServerPlayer player, WalletSpec currency) {
@@ -161,38 +193,26 @@ public final class ChronicleEngineWalletService {
 
     private static boolean removeCurrencyItems(ServerPlayer player, WalletSpec currency, int count) {
         int remaining = count;
+        Map<String, Integer> costs = new LinkedHashMap<>();
         for (String itemId : currency.itemIds()) {
             int available = ChronicleEngineItems.countItem(player, itemId);
             if (available <= 0) {
                 continue;
             }
             int removed = Math.min(remaining, available);
-            if (!ChronicleEngineItems.removeItem(player, itemId, removed)) {
-                return false;
-            }
+            costs.put(itemId, removed);
             remaining -= removed;
             if (remaining <= 0) {
-                return true;
+                break;
             }
         }
-        return remaining <= 0;
-    }
-
-    private static long removeAllFrom(List<ItemStack> stacks, String itemId) {
-        long removed = 0L;
-        for (ItemStack stack : stacks) {
-            if (ChronicleEngineItems.matches(stack, itemId)) {
-                removed += stack.getCount();
-                stack.setCount(0);
-            }
-        }
-        return removed;
+        return remaining <= 0 && ChronicleEngineItems.removeItems(player, costs);
     }
 
     private static void add(ServerPlayer player, String itemId, long amount) {
         WalletSpec currency = ChronicleEngineData.walletCurrencyByItem(itemId);
         String key = storageKey(currency, itemId);
-        long next = Math.max(0L, balance(player, itemId) + amount);
+        long next = Math.max(0L, Math.addExact(balance(player, itemId), amount));
         balances(player).putLong(key, next);
     }
 

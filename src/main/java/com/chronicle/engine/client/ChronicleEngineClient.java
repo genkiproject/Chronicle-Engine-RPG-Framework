@@ -8,6 +8,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.Font;
 import net.minecraft.network.chat.Component;
+import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.util.Mth;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.client.event.RegisterKeyMappingsEvent;
@@ -25,6 +26,9 @@ public final class ChronicleEngineClient {
     private static KeyMapping openJournal;
     private static List<ChronicleEngineNetwork.MarkerLine> markers = new ArrayList<>();
     private static List<ChronicleEngineNetwork.TrackerQuest> trackers = List.of();
+    private static long markersUpdatedAt = System.currentTimeMillis();
+    private static long trackersUpdatedAt = System.currentTimeMillis();
+    private static final ChronicleEngineJournalSnapshotScope journalDelivery = new ChronicleEngineJournalSnapshotScope();
 
     private ChronicleEngineClient() {
     }
@@ -48,9 +52,18 @@ public final class ChronicleEngineClient {
     public static void openJournal(ChronicleEngineNetwork.OpenJournalPacket packet) {
         if (Minecraft.getInstance().screen instanceof ChronicleEngineJournalScreen journalScreen) {
             journalScreen.updatePacket(packet);
-        } else {
+        } else if (journalDelivery.mayOpen(false)) {
             Minecraft.getInstance().setScreen(new ChronicleEngineJournalScreen(packet));
         }
+    }
+
+    /** Keeps the existing embedded-journal mixin entry point, but never opens a screen. */
+    public static void receiveJournalSnapshot(ChronicleEngineNetwork.OpenJournalPacket packet) {
+        journalDelivery.deliverSnapshot(() -> openJournal(packet));
+    }
+
+    public static boolean isJournalSnapshotDelivery() {
+        return journalDelivery.isSnapshot();
     }
 
     public static void openWallet(ChronicleEngineNetwork.OpenWalletPacket packet) {
@@ -69,16 +82,44 @@ public final class ChronicleEngineClient {
         }
     }
 
+    public static void openEditor(ChronicleEngineNetwork.OpenEditorPacket packet) {
+        if (Minecraft.getInstance().screen instanceof ChronicleEngineEditorScreen editorScreen) {
+            editorScreen.updateIndex(packet);
+        } else {
+            Minecraft.getInstance().setScreen(new ChronicleEngineEditorScreen(packet));
+        }
+    }
+
+    public static void openEditorDocument(ChronicleEngineNetwork.EditorDocumentPacket packet) {
+        if (Minecraft.getInstance().screen instanceof ChronicleEngineEditorScreen editorScreen) {
+            editorScreen.openDocument(packet);
+        }
+    }
+
+    public static void editorStatus(ChronicleEngineNetwork.EditorStatusPacket packet) {
+        if (Minecraft.getInstance().screen instanceof ChronicleEngineEditorScreen editorScreen) {
+            editorScreen.setStatus(packet);
+        }
+    }
+
     public static void closeScreen() {
         Minecraft.getInstance().setScreen(null);
     }
 
     public static void setMarkers(List<ChronicleEngineNetwork.MarkerLine> newMarkers) {
-        markers = List.copyOf(newMarkers);
+        List<ChronicleEngineNetwork.MarkerLine> next = List.copyOf(newMarkers);
+        if (!next.equals(markers)) {
+            markersUpdatedAt = System.currentTimeMillis();
+        }
+        markers = next;
     }
 
     public static void setTrackers(List<ChronicleEngineNetwork.TrackerQuest> newTrackers) {
-        trackers = List.copyOf(newTrackers);
+        List<ChronicleEngineNetwork.TrackerQuest> next = List.copyOf(newTrackers);
+        if (!next.equals(trackers)) {
+            trackersUpdatedAt = System.currentTimeMillis();
+        }
+        trackers = next;
     }
 
     private static void onClientTick(TickEvent.ClientTickEvent event) {
@@ -86,7 +127,7 @@ public final class ChronicleEngineClient {
             return;
         }
         while (openJournal.consumeClick()) {
-            ChronicleEngineNetwork.requestJournal();
+            ChronicleEngineNetwork.requestJournalOpen();
         }
     }
 
@@ -95,81 +136,122 @@ public final class ChronicleEngineClient {
         if (minecraft.player == null || minecraft.level == null) {
             return;
         }
-        int y = renderQuestTracker(graphics, screenWidth, 12) + 6;
+        if (minecraft.screen instanceof ChronicleEngineJournalScreen || minecraft.screen instanceof ChronicleEngineTeamScreen
+                || minecraft.screen instanceof ChronicleEngineWalletScreen || minecraft.screen instanceof ChronicleEngineShopScreen
+                || minecraft.screen instanceof ChronicleEngineDialogueScreen || minecraft.screen instanceof ChronicleEngineEditorScreen) return;
+        int y = renderQuestTracker(graphics, screenWidth, screenHeight, 12) + 6;
         if (markers.isEmpty()) {
             return;
         }
         String dimension = minecraft.level.dimension().location().toString();
         int x = screenWidth - 196;
+        int markerOrder = 0;
         for (ChronicleEngineNetwork.MarkerLine marker : markers) {
             if (!marker.dimension().equals(dimension)) {
                 continue;
             }
+            float appearance = ChronicleEngineUi.stagger(markersUpdatedAt, markerOrder++, 45L, 190.0F);
             double distance = Math.sqrt(minecraft.player.distanceToSqr(marker.x() + 0.5D, marker.y() + 0.5D, marker.z() + 0.5D));
-            String text = "◇ " + marker.label() + "  " + (int) distance + "m";
-            graphics.fill(x - 6, y - 4, x + 188, y + 12, 0x88000000);
-            graphics.drawString(minecraft.font, text, x, y, 0xFFFFD46A, false);
+            String meters = "  " + (int) distance + "m";
+            String text = minecraft.font.plainSubstrByWidth(marker.label(), 172 - minecraft.font.width(meters)) + meters;
+            int slide = (int) ((1.0F - appearance) * 14.0F);
+            ChronicleEngineUi.renderFrame(graphics, x - 6 + slide, y - 4, x + 188 + slide, y + 12, 0, appearance * 0.72F);
+            ChronicleEngineUi.renderPulseMarker(graphics, x + slide + 2, y + 4, appearance, ChronicleEngineUi.BLUE);
+            graphics.drawString(minecraft.font, text, x + slide + 11, y, ChronicleEngineUi.argb((int) (245 * appearance), ChronicleEngineUi.GOLD), false);
             y += 16;
-            if (y > Math.min(screenHeight - 16, 108)) {
+            if (y > screenHeight - 18) {
                 break;
             }
         }
     }
 
-    private static int renderQuestTracker(GuiGraphics graphics, int screenWidth, int top) {
+    private static int renderQuestTracker(GuiGraphics graphics, int screenWidth, int screenHeight, int top) {
+        List<ChronicleEngineNetwork.TrackerQuest> visible = trackers.stream()
+                .filter(ChronicleEngineNetwork.TrackerQuest::visible)
+                .limit(2)
+                .toList();
+        if (visible.isEmpty()) {
+            return top;
+        }
         int y = top;
-        for (ChronicleEngineNetwork.TrackerQuest tracker : trackers.stream().filter(ChronicleEngineNetwork.TrackerQuest::visible).limit(2).toList()) {
-            y = renderSingleTracker(graphics, screenWidth, y, tracker) + 4;
+        int available = Math.max(72, screenHeight - top - 18 - (visible.size() - 1) * 4);
+        int cardBudget = Math.max(52, available / visible.size());
+        for (int i = 0; i < visible.size(); i++) {
+            y = renderSingleTracker(graphics, screenWidth, y, cardBudget, visible.get(i), i) + 4;
         }
         return y;
     }
 
-    private static int renderSingleTracker(GuiGraphics graphics, int screenWidth, int top, ChronicleEngineNetwork.TrackerQuest tracker) {
+    private static int renderSingleTracker(GuiGraphics graphics, int screenWidth, int top, int maxRenderedHeight, ChronicleEngineNetwork.TrackerQuest tracker, int order) {
         Minecraft minecraft = Minecraft.getInstance();
         Font font = minecraft.font;
-        float scale = 0.78F;
-        int logicalWidth = 184;
+        int logicalWidth = 204;
+        List<FormattedCharSequence> phaseLines = font.split(tracker.phaseTitle(), logicalWidth - 12);
+        List<FormattedCharSequence> descriptionLines = tracker.description().getString().isBlank()
+                ? List.of()
+                : font.split(tracker.description(), logicalWidth - 20);
+        List<List<FormattedCharSequence>> objectiveLines = tracker.objectives().stream()
+                .map(line -> font.split(line.text(), logicalWidth - 20 - font.width(line.progress() + "/" + line.required()))).toList();
+        int descriptionHeight = descriptionLines.isEmpty() ? 0 : descriptionLines.size() * 10 + 5;
+        int headerHeight = 17 + phaseLines.size() * 10 + 4;
+        int objectiveHeight = objectiveLines.stream().mapToInt(lines -> Math.max(1, lines.size()) * 10 + 8).sum();
+        int logicalHeight = headerHeight + descriptionHeight + objectiveHeight + 6;
+        float scale = Math.min(0.74F, maxRenderedHeight / (float) Math.max(1, logicalHeight));
         int renderedWidth = Mth.ceil(logicalWidth * scale);
-        int x = screenWidth - renderedWidth - 8;
-        int lineCount = Math.min(2, tracker.objectives().size());
-        int logicalHeight = 31 + lineCount * 15;
+        float appearance = ChronicleEngineUi.stagger(trackersUpdatedAt, order, 55L, 210.0F);
+        int x = screenWidth - renderedWidth - 8 + (int) ((1.0F - appearance) * 18.0F);
         graphics.pose().pushPose();
         graphics.pose().translate(x, top, 0.0F);
         graphics.pose().scale(scale, scale, 1.0F);
-        graphics.fill(0, 0, logicalWidth, logicalHeight, 0xAD000000);
-        graphics.fill(0, 0, logicalWidth, 1, 0x8CFFD46A);
-        graphics.fill(6, 20, logicalWidth - 6, 21, 0x2AFFFFFF);
-        graphics.drawString(font, trimToWidth(font, tracker.questTitle(), logicalWidth - 12), 6, 4, 0xFFFFD46A, false);
-        graphics.drawString(font, trimToWidth(font, tracker.phaseTitle(), logicalWidth - 12), 6, 13, 0xFFE5E5E5, false);
-
-        int y = 25;
-        for (int i = 0; i < lineCount; i++) {
+        ChronicleEngineUi.renderFrame(graphics, 0, 0, logicalWidth, logicalHeight, headerHeight - 4, appearance);
+        graphics.drawString(font, trimToWidth(font, tracker.questTitle(), logicalWidth - 12), 6, 3, ChronicleEngineUi.argb((int) (255 * appearance), ChronicleEngineUi.GOLD), false);
+        int y = 15;
+        for (FormattedCharSequence line : phaseLines) {
+            graphics.drawString(font, line, 6, y, ChronicleEngineUi.argb((int) (238 * appearance), ChronicleEngineUi.TEXT), false);
+            y += 10;
+        }
+        y = headerHeight;
+        if (!descriptionLines.isEmpty()) {
+            graphics.fill(6, y - 1, 8, y + descriptionLines.size() * 10, ChronicleEngineUi.argb((int) (155 * appearance), ChronicleEngineUi.BLUE));
+            for (FormattedCharSequence line : descriptionLines) {
+                graphics.drawString(font, line, 11, y, ChronicleEngineUi.argb((int) (205 * appearance), ChronicleEngineUi.MUTED), false);
+                y += 10;
+            }
+            y += 5;
+        }
+        for (int i = 0; i < tracker.objectives().size(); i++) {
             ChronicleEngineNetwork.TrackerLine line = tracker.objectives().get(i);
-            String label = trimToWidth(font, line.text(), logicalWidth - 47);
-            graphics.drawString(font, label, 6, y, 0xFFD8D8D8, false);
-            graphics.drawString(font, line.progress() + "/" + line.required(), logicalWidth - 37, y, 0xFFB7B7B7, false);
+            int lineStart = y;
+            for (FormattedCharSequence label : objectiveLines.get(i)) {
+                graphics.drawString(font, label, 6, y, ChronicleEngineUi.argb((int) (224 * appearance), 0xD8D8D8), false);
+                y += 10;
+            }
+            String count = line.progress() + "/" + line.required();
+            graphics.drawString(font, count, logicalWidth - 6 - font.width(count), lineStart,
+                    ChronicleEngineUi.argb((int) (196 * appearance), ChronicleEngineUi.MUTED), false);
+            y = Math.max(y, lineStart + 10);
             int barWidth = logicalWidth - 12;
             int fill = line.required() <= 0 ? 0 : Math.min(barWidth, (int) ((line.progress() / (float) line.required()) * barWidth));
-            graphics.fill(6, y + 9, 6 + barWidth, y + 11, 0x3AFFFFFF);
-            graphics.fill(6, y + 9, 6 + fill, y + 11, line.progress() >= line.required() ? 0xBB8EE28E : 0xBBFFD46A);
-            y += 15;
-        }
-        if (tracker.objectives().size() > lineCount) {
-            graphics.drawString(font, "...", logicalWidth - 16, logicalHeight - 9, 0xFFB7B7B7, false);
+            graphics.fill(6, y, 6 + barWidth, y + 2, ChronicleEngineUi.argb((int) (58 * appearance), 0xFFFFFF));
+            graphics.fill(6, y, 6 + fill, y + 2, ChronicleEngineUi.argb((int) (195 * appearance), line.progress() >= line.required() ? ChronicleEngineUi.GREEN : ChronicleEngineUi.GOLD));
+            if (line.progress() < line.required()) {
+                ChronicleEngineUi.renderPulseMarker(graphics, 7 + fill, y + 1, appearance, ChronicleEngineUi.GOLD);
+            }
+            y += 8;
         }
         graphics.pose().popPose();
         return top + Mth.ceil(logicalHeight * scale);
     }
 
-    private static String trimToWidth(Font font, String value, int width) {
+    private static Component trimToWidth(Font font, Component value, int width) {
         if (font.width(value) <= width) {
             return value;
         }
-        String result = value;
+        String result = value.getString();
         while (!result.isEmpty() && font.width(result + "...") > width) {
             result = result.substring(0, result.length() - 1);
         }
-        return result + "...";
+        return Component.literal(result + "...").withStyle(value.getStyle());
     }
 
     @Mod.EventBusSubscriber(modid = ChronicleEngine.MOD_ID, value = Dist.CLIENT, bus = Mod.EventBusSubscriber.Bus.MOD)

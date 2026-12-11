@@ -5,11 +5,12 @@ import com.chronicle.engine.data.QuestSpec;
 import com.google.gson.JsonObject;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.nbt.TagParser;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.EnchantedBookItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -21,6 +22,10 @@ import net.minecraft.world.item.enchantment.EnchantmentInstance;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.Optional;
 
 public final class ChronicleEngineItems {
@@ -29,7 +34,10 @@ public final class ChronicleEngineItems {
 
     public static boolean hasItem(ServerPlayer player, String itemId, int count) {
         int remaining = count;
-        for (ItemStack stack : player.getInventory().items) {
+        if (remaining <= 0) {
+            return true;
+        }
+        for (ItemStack stack : carriedItems(player)) {
             if (matches(stack, itemId)) {
                 remaining -= stack.getCount();
                 if (remaining <= 0) {
@@ -41,31 +49,113 @@ public final class ChronicleEngineItems {
     }
 
     public static boolean removeItem(ServerPlayer player, String itemId, int count) {
-        if (!hasItem(player, itemId, count)) {
+        return removeItems(player, Map.of(itemId, count));
+    }
+
+    /** Preflight all slots/costs; apply together and restore earlier slots on adapter failure. */
+    public static boolean removeItems(ServerPlayer player, Map<String, Integer> costs) {
+        List<InventoryMutation> mutations = removalPlan(player, costs);
+        return mutations != null && applyMutations(player, mutations);
+    }
+
+    /** Uses the same complete delivery plan as removeItems, without changing any slot. */
+    public static boolean hasItems(ServerPlayer player, Map<String, Integer> costs) {
+        return removalPlan(player, costs) != null;
+    }
+
+    private static List<InventoryMutation> removalPlan(ServerPlayer player, Map<String, Integer> costs) {
+        Map<String, Integer> remaining = new LinkedHashMap<>();
+        for (Map.Entry<String, Integer> cost : costs.entrySet()) {
+            if (cost.getValue() == null || cost.getValue() < 0) {
+                return null;
+            }
+            remaining.put(cost.getKey(), cost.getValue());
+        }
+        List<InventoryMutation> mutations = new ArrayList<>();
+        try {
+            for (ChronicleEngineInventoryAccess.Access access : ChronicleEngineInventoryAccess.accesses(player)) {
+                ItemStack before = access.slot().stack().copy();
+                for (Map.Entry<String, Integer> cost : remaining.entrySet()) {
+                    if (cost.getValue() > 0 && matches(before, cost.getKey())) {
+                        int removed = Math.min(cost.getValue(), before.getCount());
+                        ItemStack after = before.copy();
+                        after.shrink(removed);
+                        mutations.add(new InventoryMutation(access, before, after));
+                        cost.setValue(cost.getValue() - removed);
+                        break;
+                    }
+                }
+            }
+        } catch (RuntimeException exception) {
+            ChronicleEngine.LOGGER.error("Cannot inspect an inventory adapter for {}", player.getGameProfile().getName(), exception);
+            return null;
+        }
+        if (remaining.values().stream().anyMatch(count -> count > 0)) {
+            return null;
+        }
+        return mutations;
+    }
+
+    private static boolean applyMutations(ServerPlayer player, List<InventoryMutation> mutations) {
+        int applied = 0;
+        Set<ChronicleEngineInventoryAccess.Provider> changed = new LinkedHashSet<>();
+        try {
+            for (InventoryMutation mutation : mutations) {
+                applied++;
+                changed.add(mutation.access().provider());
+                mutation.access().slot().setStack(mutation.after().copy());
+            }
+        } catch (RuntimeException exception) {
+            for (int i = applied - 1; i >= 0; i--) {
+                InventoryMutation mutation = mutations.get(i);
+                try {
+                    mutation.access().slot().setStack(mutation.before().copy());
+                } catch (RuntimeException rollbackFailure) {
+                    exception.addSuppressed(rollbackFailure);
+                }
+            }
+            notifyInventoryChanged(player, changed);
+            ChronicleEngine.LOGGER.error("Inventory adapter delivery failed; attempted rollback for {}", player.getGameProfile().getName(), exception);
             return false;
         }
-        int remaining = count;
-        Inventory inventory = player.getInventory();
-        for (int i = 0; i < inventory.items.size() && remaining > 0; i++) {
-            ItemStack stack = inventory.items.get(i);
-            if (matches(stack, itemId)) {
-                int removed = Math.min(remaining, stack.getCount());
-                stack.shrink(removed);
-                remaining -= removed;
-            }
-        }
-        inventory.setChanged();
+        notifyInventoryChanged(player, changed);
         return true;
     }
 
     public static int countItem(ServerPlayer player, String itemId) {
         int total = 0;
-        for (ItemStack stack : player.getInventory().items) {
+        for (ItemStack stack : carriedItems(player)) {
             if (matches(stack, itemId)) {
                 total += stack.getCount();
             }
         }
         return total;
+    }
+
+    private static List<ItemStack> carriedItems(ServerPlayer player) {
+        List<ItemStack> stacks = new ArrayList<>();
+        try {
+            for (ChronicleEngineInventoryAccess.Access access : ChronicleEngineInventoryAccess.accesses(player)) {
+                stacks.add(access.slot().stack());
+            }
+        } catch (RuntimeException exception) {
+            ChronicleEngine.LOGGER.error("Cannot inspect an inventory adapter for {}", player.getGameProfile().getName(), exception);
+            return List.of();
+        }
+        return stacks;
+    }
+
+    private static void notifyInventoryChanged(ServerPlayer player, Set<ChronicleEngineInventoryAccess.Provider> providers) {
+        for (ChronicleEngineInventoryAccess.Provider provider : providers) {
+            try {
+                provider.onChanged(player);
+            } catch (RuntimeException exception) {
+                ChronicleEngine.LOGGER.error("Inventory adapter change notification failed for {}", player.getGameProfile().getName(), exception);
+            }
+        }
+    }
+
+    private record InventoryMutation(ChronicleEngineInventoryAccess.Access access, ItemStack before, ItemStack after) {
     }
 
     public static boolean matches(ItemStack stack, String itemId) {
@@ -135,9 +225,57 @@ public final class ChronicleEngineItems {
     }
 
     public static void giveStack(ServerPlayer player, ItemStack stack) {
-        if (!player.getInventory().add(stack)) {
-            player.drop(stack, false);
+        if (stack.isEmpty()) return;
+        // Never use Inventory.add: creative players can report success while
+        // deleting a full-inventory reward. Pending stacks survive logout/death.
+        CompoundTag root = ChronicleEnginePlayerData.root(player);
+        ListTag pending = root.getList("pendingItemRewards", Tag.TAG_COMPOUND);
+        // ItemStack Count is a signed byte in vanilla NBT. Serialize a legal
+        // one-item template before splitting, otherwise e.g. 200 becomes -56
+        // and is discarded as empty on the very first delivery attempt.
+        ChronicleEngineRewardQueue.append(pending, stack.copyWithCount(1).save(new CompoundTag()),
+                stack.getCount(), stack.getMaxStackSize());
+        root.put("pendingItemRewards", pending);
+        deliverPendingRewards(player);
+    }
+
+    /** Retry safe delivery into vanilla plus registered extra slots; never discard a remainder. */
+    public static void deliverPendingRewards(ServerPlayer player) {
+        if (!player.isAlive()) return;
+        CompoundTag root = ChronicleEnginePlayerData.root(player);
+        ListTag pending = root.getList("pendingItemRewards", Tag.TAG_COMPOUND);
+        if (pending.isEmpty()) return;
+        ListTag remaining = new ListTag();
+        for (int i = 0; i < pending.size(); i++) {
+            ItemStack reward = ItemStack.of(pending.getCompound(i));
+            if (reward.isEmpty()) continue;
+            try {
+                List<InventoryMutation> mutations = new ArrayList<>();
+                List<ChronicleEngineInventoryAccess.Access> accesses = ChronicleEngineInventoryAccess.accesses(player);
+                // Merge compatible stacks before occupying empty slots.
+                for (int pass = 0; pass < 2 && !reward.isEmpty(); pass++) {
+                    for (ChronicleEngineInventoryAccess.Access access : accesses) {
+                        ItemStack before = access.slot().stack().copy();
+                        if ((pass == 0 && (before.isEmpty() || !ItemStack.isSameItemSameTags(before, reward)))
+                                || (pass == 1 && !before.isEmpty())) continue;
+                        int room = Math.min(reward.getMaxStackSize(), 64) - before.getCount();
+                        int inserted = Math.min(room, reward.getCount());
+                        if (inserted <= 0) continue;
+                        ItemStack after = before.isEmpty() ? reward.copy() : before.copy();
+                        after.setCount(before.getCount() + inserted);
+                        mutations.add(new InventoryMutation(access, before, after));
+                        reward.shrink(inserted);
+                        if (reward.isEmpty()) break;
+                    }
+                }
+                if (!applyMutations(player, mutations)) reward = ItemStack.of(pending.getCompound(i));
+            } catch (RuntimeException failure) {
+                ChronicleEngine.LOGGER.error("Pending reward delivery failed for {}", player.getGameProfile().getName(), failure);
+                reward = ItemStack.of(pending.getCompound(i));
+            }
+            if (!reward.isEmpty()) remaining.add(reward.save(new CompoundTag()));
         }
+        root.put("pendingItemRewards", remaining);
     }
 
     public static void executeReward(ServerPlayer player, QuestSpec.Reward reward) {

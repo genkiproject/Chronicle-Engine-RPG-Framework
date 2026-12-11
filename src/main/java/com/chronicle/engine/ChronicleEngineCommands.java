@@ -2,6 +2,8 @@ package com.chronicle.engine;
 
 import com.chronicle.engine.network.ChronicleEngineNetwork;
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
@@ -26,7 +28,21 @@ public final class ChronicleEngineCommands {
                 .then(Commands.literal("reload")
                         .requires(source -> source.hasPermission(2))
                         .executes(context -> {
-                            context.getSource().sendSuccess(() -> Component.translatable("command.chronicle_engine.reload"), true);
+                            CommandSourceStack source = context.getSource();
+                            source.getServer().reloadResources(source.getServer().getPackRepository().getSelectedIds())
+                                    .whenComplete((unused, throwable) -> source.getServer().execute(() -> {
+                                        if (throwable == null) {
+                                            source.sendSuccess(() -> Component.translatable("command.chronicle_engine.reload"), true);
+                                        } else {
+                                            source.sendFailure(Component.translatable("command.chronicle_engine.reload_failed", throwable.getMessage()));
+                                        }
+                                    }));
+                            return 1;
+                        }))
+                .then(Commands.literal("editor")
+                        .requires(ChronicleEngineCommands::canEdit)
+                        .executes(context -> {
+                            ChronicleEngineEditorService.open(context.getSource().getPlayerOrException());
                             return 1;
                         }))
                 .then(Commands.literal("dialogue")
@@ -42,6 +58,7 @@ public final class ChronicleEngineCommands {
                                                     });
                                                 })))))
                 .then(Commands.literal("quest")
+                        .then(notifyObjectiveCommand())
                         .then(Commands.literal("give")
                                 .requires(source -> source.hasPermission(2))
                                 .then(Commands.argument("targets", EntityArgument.players())
@@ -60,6 +77,26 @@ public final class ChronicleEngineCommands {
                                                         ChronicleEngineQuestService.complete(player, id.toString());
                                                         return true;
                                                     });
+                                                }))))
+                        .then(Commands.literal("complete_node")
+                                .requires(source -> source.hasPermission(2))
+                                .then(Commands.argument("targets", EntityArgument.players())
+                                        .then(Commands.argument("quest_id", ResourceLocationArgument.id())
+                                                .executes(context -> {
+                                                    ResourceLocation id = ResourceLocationArgument.getId(context, "quest_id");
+                                                    int completed = forPlayers(
+                                                            EntityArgument.getPlayers(context, "targets"),
+                                                            player -> ChronicleEngineQuestService.completeCurrentNode(player, id.toString())
+                                                    );
+                                                    if (completed == 0) {
+                                                        context.getSource().sendFailure(Component.translatable("command.chronicle_engine.complete_node.failed", id));
+                                                    } else {
+                                                        context.getSource().sendSuccess(
+                                                                () -> Component.translatable("command.chronicle_engine.complete_node.success", completed, id),
+                                                                true
+                                                        );
+                                                    }
+                                                    return completed;
                                                 }))))
                         .then(Commands.literal("reset")
                                 .requires(source -> source.hasPermission(2))
@@ -111,6 +148,28 @@ public final class ChronicleEngineCommands {
                                                 })))));
     }
 
+    private static LiteralArgumentBuilder<CommandSourceStack> notifyObjectiveCommand() {
+        return Commands.literal("notify")
+                .requires(source -> source.hasPermission(2))
+                .then(Commands.argument("targets", EntityArgument.players())
+                        .then(Commands.argument("quest_id", ResourceLocationArgument.id())
+                                .then(Commands.argument("phase_id", ResourceLocationArgument.id())
+                                        .then(Commands.argument("type", StringArgumentType.word())
+                                                .then(Commands.argument("target_id", ResourceLocationArgument.id())
+                                                        .then(Commands.argument("amount", IntegerArgumentType.integer(1))
+                                                                .executes(context -> forPlayers(
+                                                                        EntityArgument.getPlayers(context, "targets"),
+                                                                        player -> ChronicleEngineQuestService.notifyObjectiveForQuest(
+                                                                                player,
+                                                                                ResourceLocationArgument.getId(context, "quest_id").toString(),
+                                                                                ResourceLocationArgument.getId(context, "phase_id").toString(),
+                                                                                StringArgumentType.getString(context, "type"),
+                                                                                ResourceLocationArgument.getId(context, "target_id").toString(),
+                                                                                IntegerArgumentType.getInteger(context, "amount")
+                                                                        )
+                                                                ))))))));
+    }
+
     private static int forPlayers(Collection<ServerPlayer> players, PlayerAction action) {
         int count = 0;
         for (ServerPlayer player : players) {
@@ -119,6 +178,11 @@ public final class ChronicleEngineCommands {
             }
         }
         return count;
+    }
+
+    private static boolean canEdit(CommandSourceStack source) {
+        ServerPlayer player = source.getPlayer();
+        return source.hasPermission(2) || player != null && ChronicleEngineEditorService.canEdit(player);
     }
 
     @FunctionalInterface

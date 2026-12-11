@@ -23,6 +23,13 @@ public class ChronicleEngineWalletScreen extends Screen {
     private ButtonArea withdrawButton;
     private String selectedItemId = "";
     private EditBox amountBox;
+    private int scroll;
+
+    @Override
+    public boolean mouseScrolled(double x, double y, double delta) {
+        scroll = Math.max(0, scroll - (int)Math.signum(delta));
+        return true;
+    }
 
     public ChronicleEngineWalletScreen(ChronicleEngineNetwork.OpenWalletPacket packet) {
         super(Component.translatable("screen.chronicle_engine.wallet"));
@@ -70,24 +77,24 @@ public class ChronicleEngineWalletScreen extends Screen {
 
     @Override
     public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
-        float progress = ease(Mth.clamp((System.currentTimeMillis() - openedAt) / 180.0F, 0.0F, 1.0F));
-        graphics.fill(0, 0, width, height, argb((int) (88 * progress), 0x000000));
+        float progress = ChronicleEngineUi.openProgress(openedAt, 210.0F);
+        ChronicleEngineUi.renderBackdrop(graphics, width, height, progress);
 
-        int panelWidth = Math.min(460, width - 38);
-        int panelHeight = Math.min(270, height - 44);
+        int panelWidth = Math.min(460, width - 18);
+        int panelHeight = Math.min(270, height - 20);
         int left = (width - panelWidth) / 2;
         int top = (height - panelHeight) / 2 + (int) ((1.0F - progress) * 12.0F);
         int right = left + panelWidth;
         int bottom = top + panelHeight;
 
-        graphics.fill(left, top, right, bottom, argb((int) (212 * progress), 0x08090B));
-        graphics.fill(left, top, right, top + 32, argb((int) (190 * progress), 0x151922));
-        graphics.fill(left, top + 32, right, top + 33, argb((int) (96 * progress), 0xD8C18A));
-        graphics.drawString(font, title, left + 38, top + 12, argb((int) (245 * progress), 0xFFD46A), false);
+        ChronicleEngineUi.renderFrame(graphics, left, top, right, bottom, 32, progress);
+        graphics.drawString(font, title, left + 38, top + 12, argb((int) (245 * progress), 0xE3B880), false);
         graphics.renderItem(new ItemStack(ChronicleEngineRegistry.WALLET.get()), left + 14, top + 8);
 
-        renderCurrencyList(graphics, mouseX, mouseY, progress, left + 14, top + 48, left + 188, bottom - 18);
-        renderControls(graphics, mouseX, mouseY, progress, left + 208, top + 50, right - 18, bottom - 18);
+        int divider = left + panelWidth * 42 / 100;
+        graphics.fill(divider, top + 42, divider + 1, bottom - 10, 0x996A83A8);
+        renderCurrencyList(graphics, mouseX, mouseY, progress, left + 10, top + 42, divider - 9, bottom - 8);
+        renderControls(graphics, mouseX, mouseY, progress, divider + 12, top + 42, right - 12, bottom - 8);
         renderHoveredTooltip(graphics, mouseX, mouseY);
         super.render(graphics, mouseX, mouseY, partialTick);
     }
@@ -95,20 +102,20 @@ public class ChronicleEngineWalletScreen extends Screen {
     private void renderCurrencyList(GuiGraphics graphics, int mouseX, int mouseY, float progress, int left, int top, int right, int bottom) {
         currencyAreas.clear();
         int y = top;
-        for (ChronicleEngineNetwork.WalletLine line : packet.wallet()) {
-            if (y + 38 > bottom) {
-                break;
-            }
+        int visible = Math.max(1, (bottom - top) / 38);
+        scroll = Mth.clamp(scroll, 0, Math.max(0, packet.wallet().size() - visible));
+        ChronicleEngineUi.scrollbar(graphics, right + 4, top, visible * 38, packet.wallet().size() * 38, scroll * 38, ChronicleEngineUi.GOLD);
+        for (int i = scroll; i < Math.min(packet.wallet().size(), scroll + visible); i++) {
+            var line = packet.wallet().get(i);
             boolean selected = line.itemId().equals(selectedItemId);
             boolean hovered = mouseX >= left && mouseX <= right && mouseY >= y && mouseY <= y + 32;
-            graphics.fill(left, y, right, y + 32, argb((int) ((selected ? 154 : hovered ? 116 : 86) * progress), selected ? 0x27303C : 0x101318));
-            graphics.fill(left, y, left + 2, y + 32, argb((int) ((selected ? 220 : 75) * progress), 0xFFD46A));
+            ChronicleEngineUi.row(graphics, left, y, right, y + 32, selected, hovered, ChronicleEngineUi.GOLD, progress);
             ItemStack stack = stack(line.itemId());
             if (!stack.isEmpty()) {
                 graphics.renderItem(stack, left + 8, y + 8);
             }
-            graphics.drawString(font, trim(line.name().getString(), 15), left + 30, y + 6, argb((int) (235 * progress), 0xEDEDED), false);
-            graphics.drawString(font, Long.toString(line.amount()), left + 30, y + 19, argb((int) (205 * progress), 0xFFD46A), false);
+            graphics.drawString(font, font.plainSubstrByWidth(line.name().getString(), right - left - 34), left + 30, y + 6, argb((int) (235 * progress), 0xF2F6F5), false);
+            graphics.drawString(font, Long.toString(line.amount()), left + 30, y + 19, argb((int) (205 * progress), 0xE3B880), false);
             currencyAreas.add(new CurrencyArea(line.itemId(), left, y, right - left, 32));
             y += 38;
         }
@@ -118,45 +125,46 @@ public class ChronicleEngineWalletScreen extends Screen {
         amountButtons.clear();
         withdrawButton = null;
         ChronicleEngineNetwork.WalletLine line = selectedLine();
+        amountBox.setVisible(line != null);
         if (line == null) {
             graphics.drawString(font, Component.translatable("screen.chronicle_engine.wallet.no_currency"), left, top, argb((int) (210 * progress), 0xCFCFCF), false);
             return;
         }
-        graphics.drawString(font, line.name(), left, top, argb((int) (245 * progress), 0xFFD46A), false);
-        graphics.drawString(font, Component.translatable("screen.chronicle_engine.wallet.balance", line.amount()), left, top + 16, argb((int) (210 * progress), 0xD8D8D8), false);
-        graphics.drawString(font, Component.translatable("screen.chronicle_engine.wallet.amount"), left, top + 43, argb((int) (190 * progress), 0xB7B7B7), false);
+        graphics.drawString(font, font.plainSubstrByWidth(line.name().getString(), right - left), left, top, argb((int) (245 * progress), 0xE3B880), false);
+        graphics.drawString(font, Component.translatable("screen.chronicle_engine.wallet.balance", line.amount()), left, top + 16, argb((int) (210 * progress), 0xC3D4E5), false);
+        graphics.drawString(font, Component.translatable("screen.chronicle_engine.wallet.amount"), left, top + 30, argb((int) (190 * progress), 0xB6CFDA), false);
         if (amountBox != null) {
             amountBox.setX(left);
-            amountBox.setY(top + 56);
-            amountBox.setWidth(Math.min(96, right - left));
+            amountBox.setY(top + 42);
+            amountBox.setWidth(right - left);
         }
 
-        int y = top + 84;
-        renderAmountButton(graphics, mouseX, mouseY, progress, left, y, 40, "-64");
-        renderAmountButton(graphics, mouseX, mouseY, progress, left + 45, y, 34, "-1");
-        renderAmountButton(graphics, mouseX, mouseY, progress, left + 84, y, 34, "+1");
-        renderAmountButton(graphics, mouseX, mouseY, progress, left + 123, y, 40, "+64");
-        renderAmountButton(graphics, mouseX, mouseY, progress, left, y + 28, 60, "all");
-        renderAmountButton(graphics, mouseX, mouseY, progress, left + 65, y + 28, 60, "half");
+        int y = top + 66;
+        int width = right - left;
+        String[] steps = {"-64", "-1", "+1", "+64"};
+        for (int i = 0; i < steps.length; i++)
+            renderAmountButton(graphics, mouseX, mouseY, progress, left + i * (width + 3) / 4, y, (width - 9) / 4, steps[i]);
+        renderAmountButton(graphics, mouseX, mouseY, progress, left, y + 24, (width - 4) / 2, "all");
+        renderAmountButton(graphics, mouseX, mouseY, progress, left + width / 2 + 2, y + 24, (width - 4) / 2, "half");
 
-        int buttonWidth = Math.min(138, right - left);
-        int buttonY = bottom - 28;
-        boolean hovered = mouseX >= left && mouseX <= left + buttonWidth && mouseY >= buttonY && mouseY <= buttonY + 24;
-        graphics.fill(left, buttonY, left + buttonWidth, buttonY + 24, argb((int) ((hovered ? 170 : 135) * progress), hovered ? 0x353B45 : 0x20242B));
-        graphics.fill(left, buttonY, left + 2, buttonY + 24, argb((int) (225 * progress), 0xFFD46A));
-        graphics.drawString(font, Component.translatable("screen.chronicle_engine.wallet.withdraw"), left + 12, buttonY + 8, argb((int) (235 * progress), hovered ? 0xFFD46A : 0xEDEDED), false);
-        withdrawButton = new ButtonArea(left, buttonY, buttonWidth, 24, "withdraw");
+        int buttonY = Math.min(top + 128, bottom - 24);
+        boolean enabled = line.amount() >= requestedAmount() && !amountBox.getValue().isBlank();
+        boolean hovered = enabled && mouseX >= left && mouseX <= right && mouseY >= buttonY && mouseY <= buttonY + 24;
+        ChronicleEngineUi.row(graphics, left, buttonY, right, buttonY + 24, enabled, hovered, ChronicleEngineUi.GOLD, progress);
+        graphics.drawCenteredString(font, Component.translatable("screen.chronicle_engine.wallet.withdraw"), left + width / 2,
+                buttonY + 8, enabled ? ChronicleEngineUi.GOLD : ChronicleEngineUi.MUTED);
+        if (enabled) withdrawButton = new ButtonArea(left, buttonY, width, 24, "withdraw");
     }
 
     private void renderAmountButton(GuiGraphics graphics, int mouseX, int mouseY, float progress, int x, int y, int width, String action) {
         boolean hovered = mouseX >= x && mouseX <= x + width && mouseY >= y && mouseY <= y + 20;
-        graphics.fill(x, y, x + width, y + 20, argb((int) ((hovered ? 160 : 110) * progress), hovered ? 0x283344 : 0x141923));
+        ChronicleEngineUi.row(graphics, x, y, x + width, y + 20, false, hovered, ChronicleEngineUi.BLUE, progress);
         Component label = switch (action) {
             case "all" -> Component.translatable("screen.chronicle_engine.wallet.all");
             case "half" -> Component.translatable("screen.chronicle_engine.wallet.half");
             default -> Component.literal(action);
         };
-        graphics.drawString(font, label, x + 7, y + 6, argb((int) (225 * progress), hovered ? 0xFFD46A : 0xEDEDED), false);
+        graphics.drawString(font, label, x + (width - font.width(label)) / 2, y + 6, argb((int) (225 * progress), hovered ? 0xE3B880 : 0xF2F6F5), false);
         amountButtons.add(new ButtonArea(x, y, width, 20, action));
     }
 
@@ -220,7 +228,7 @@ public class ChronicleEngineWalletScreen extends Screen {
                 return line;
             }
         }
-        return packet.wallet().isEmpty() ? null : packet.wallet().get(0);
+        return null;
     }
 
     private void selectDefaultCurrency() {
@@ -235,14 +243,6 @@ public class ChronicleEngineWalletScreen extends Screen {
         return BuiltInRegistries.ITEM.getOptional(id)
                 .map(ItemStack::new)
                 .orElse(ItemStack.EMPTY);
-    }
-
-    private static String trim(String value, int max) {
-        return value.length() <= max ? value : value.substring(0, Math.max(0, max - 1)) + "...";
-    }
-
-    private static float ease(float value) {
-        return 1.0F - (1.0F - value) * (1.0F - value);
     }
 
     private static long clampLong(long value, long min, long max) {

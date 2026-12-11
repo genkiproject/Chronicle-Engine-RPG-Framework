@@ -17,7 +17,7 @@ import java.util.Map;
 
 public final class ChronicleEngineConfigDataLoader {
     public static final String PACK_NAME = "chronicle_pack";
-    private static final List<String> DATA_DIRS = List.of("dialogues", "quests", "npc", "trades", "shops", "wallet");
+    private static final List<String> DATA_DIRS = List.of("dialogues", "quests", "groups", "npc", "trades", "shops", "wallet");
     private static final Gson GSON = new Gson();
 
     private ChronicleEngineConfigDataLoader() {

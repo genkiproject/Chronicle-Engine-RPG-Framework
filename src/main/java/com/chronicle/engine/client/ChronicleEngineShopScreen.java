@@ -32,6 +32,12 @@ public class ChronicleEngineShopScreen extends Screen {
     private final List<IdArea> idAreas = new ArrayList<>();
     private String selectedCategory = "__all";
     private int scroll;
+    private int categoryScroll;
+    private boolean keepCategoryVisible = true;
+    private boolean draggingCategoryScrollbar;
+    private double categoryDragOffset;
+    private ChronicleEngineShopCategoryScroll.Layout categoryLayout;
+    private Viewport entryViewport;
     private long categoryChangedAt = System.currentTimeMillis();
 
     public ChronicleEngineShopScreen(ChronicleEngineNetwork.OpenShopPacket packet) {
@@ -45,23 +51,66 @@ public class ChronicleEngineShopScreen extends Screen {
             selectedCategory = "__all";
             categoryChangedAt = System.currentTimeMillis();
         }
+        keepCategoryVisible = true;
+        draggingCategoryScrollbar = false;
+        // A shop refresh must not leave a clickable hitbox belonging to the previous packet.
+        categoryAreas.clear();
+        buyAreas.clear();
+        itemAreas.clear();
+        idAreas.clear();
+    }
+
+    @Override
+    protected void init() {
+        keepCategoryVisible = true;
+        draggingCategoryScrollbar = false;
+        categoryLayout = null;
+        entryViewport = null;
+        categoryAreas.clear();
+        buyAreas.clear();
     }
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double delta) {
+        if (categoryLayout != null && categoryLayout.contains(mouseX, mouseY)) {
+            categoryScroll = categoryLayout.clamp(categoryScroll - (int) Math.signum(delta));
+            categoryAreas.clear();
+            return true;
+        }
+        if (entryViewport == null || !entryViewport.contains(mouseX, mouseY)) {
+            return super.mouseScrolled(mouseX, mouseY, delta);
+        }
         List<ChronicleEngineNetwork.ShopEntryLine> entries = filteredEntries();
         int maxScroll = Math.max(0, entries.size() - visibleRows());
         scroll = Mth.clamp(scroll - (int) Math.signum(delta), 0, maxScroll);
+        buyAreas.clear();
         return true;
     }
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
+        if (button != 0) {
+            return super.mouseClicked(mouseX, mouseY, button);
+        }
+        if (categoryLayout != null && categoryLayout.overTrack(mouseX, mouseY)) {
+            int thumbTop = categoryLayout.thumbTop(categoryScroll);
+            if (mouseY >= thumbTop && mouseY < thumbTop + categoryLayout.thumbHeight()) {
+                categoryDragOffset = mouseY - thumbTop;
+            } else {
+                categoryDragOffset = categoryLayout.thumbHeight() / 2.0;
+                categoryScroll = categoryLayout.scrollAtThumbTop(mouseY - categoryDragOffset);
+            }
+            draggingCategoryScrollbar = true;
+            categoryAreas.clear();
+            return true;
+        }
         for (CategoryArea area : categoryAreas) {
             if (area.contains(mouseX, mouseY)) {
                 selectedCategory = area.categoryId();
                 scroll = 0;
                 categoryChangedAt = System.currentTimeMillis();
+                keepCategoryVisible = true;
+                buyAreas.clear();
                 return true;
             }
         }
@@ -75,9 +124,28 @@ public class ChronicleEngineShopScreen extends Screen {
     }
 
     @Override
+    public boolean mouseDragged(double mouseX, double mouseY, int button, double dragX, double dragY) {
+        if (button == 0 && draggingCategoryScrollbar && categoryLayout != null) {
+            categoryScroll = categoryLayout.scrollAtThumbTop(mouseY - categoryDragOffset);
+            categoryAreas.clear();
+            return true;
+        }
+        return super.mouseDragged(mouseX, mouseY, button, dragX, dragY);
+    }
+
+    @Override
+    public boolean mouseReleased(double mouseX, double mouseY, int button) {
+        if (button == 0 && draggingCategoryScrollbar) {
+            draggingCategoryScrollbar = false;
+            return true;
+        }
+        return super.mouseReleased(mouseX, mouseY, button);
+    }
+
+    @Override
     public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
-        float progress = ease(Mth.clamp((System.currentTimeMillis() - openedAt) / 180.0F, 0.0F, 1.0F));
-        graphics.fill(0, 0, width, height, argb((int) (74 * progress), 0x000000));
+        float progress = ChronicleEngineUi.openProgress(openedAt, 210.0F);
+        ChronicleEngineUi.renderBackdrop(graphics, width, height, progress);
 
         int panelWidth = panelWidth();
         int panelHeight = panelHeight();
@@ -90,11 +158,9 @@ public class ChronicleEngineShopScreen extends Screen {
         int categoryWidth = Mth.clamp(panelWidth / 4, 88, 132);
         int listLeft = left + categoryWidth + 10;
 
-        graphics.fill(left, top, right, bottom, argb((int) (205 * progress), 0x08090B));
-        graphics.fill(left, top, right, top + HEADER_HEIGHT, argb((int) (188 * progress), 0x151922));
-        graphics.fill(left, top + HEADER_HEIGHT, right, top + HEADER_HEIGHT + 1, argb((int) (82 * progress), 0xD8C18A));
+        ChronicleEngineUi.renderFrame(graphics, left, top, right, bottom, HEADER_HEIGHT, progress);
         graphics.fill(left + categoryWidth, contentTop, left + categoryWidth + 1, contentBottom, argb((int) (62 * progress), 0xFFFFFF));
-        graphics.drawString(font, packet.title(), left + 14, top + 11, argb((int) (245 * progress), 0xFFD46A), false);
+        graphics.drawString(font, trimToWidth(packet.title().getString(), panelWidth - 28), left + 14, top + 11, argb((int) (245 * progress), 0xE3B880), false);
 
         renderCategories(graphics, mouseX, mouseY, progress, left, contentTop, categoryWidth, contentBottom);
         renderEntries(graphics, mouseX, mouseY, progress, listLeft, contentTop, right, contentBottom);
@@ -110,36 +176,58 @@ public class ChronicleEngineShopScreen extends Screen {
         ChronicleEngineNetwork.WalletLine line = packet.wallet().get(0);
         int width = 122;
         int height = 24;
-        graphics.fill(x, y, x + width, y + height, argb((int) (138 * progress), 0x101318));
-        graphics.fill(x, y, x + 2, y + height, argb((int) (225 * progress), 0xFFD46A));
+        ChronicleEngineUi.row(graphics, x, y, x + width, y + height, true, false, ChronicleEngineUi.GOLD, progress);
         graphics.renderItem(new ItemStack(ChronicleEngineRegistry.WALLET.get()), x + 6, y + 4);
         ItemStack currency = stack(line.itemId());
         if (!currency.isEmpty()) {
             graphics.renderItem(currency, x + 25, y + 4);
         }
-        graphics.drawString(font, Long.toString(line.amount()), x + 47, y + 8, argb((int) (235 * progress), 0xFFD46A), false);
+        graphics.drawString(font, Long.toString(line.amount()), x + 47, y + 8, argb((int) (235 * progress), 0xE3B880), false);
     }
 
     private void renderCategories(GuiGraphics graphics, int mouseX, int mouseY, float progress, int left, int top, int categoryWidth, int bottom) {
         categoryAreas.clear();
         int rowHeight = compactLayout() ? 23 : 28;
-        int y = top;
-        for (ChronicleEngineNetwork.ShopCategoryLine category : packet.categories()) {
-            if (y + rowHeight > bottom - 18) {
-                break;
+        categoryLayout = new ChronicleEngineShopCategoryScroll.Layout(
+                left + 10, top, left + categoryWidth - 5, bottom, rowHeight, packet.categories().size());
+        categoryScroll = categoryLayout.clamp(categoryScroll);
+        if (keepCategoryVisible) {
+            for (int index = 0; index < packet.categories().size(); index++) {
+                if (packet.categories().get(index).categoryId().equals(selectedCategory)) {
+                    categoryScroll = categoryLayout.keepVisible(categoryScroll, index);
+                    break;
+                }
             }
-            boolean selected = category.categoryId().equals(selectedCategory);
-            boolean hovered = mouseX >= left + 10 && mouseX <= left + categoryWidth - 10 && mouseY >= y && mouseY <= y + rowHeight - 5;
-            int bg = selected ? 0x27303C : hovered ? 0x1E242D : 0x101318;
-            graphics.fill(left + 10, y, left + categoryWidth - 10, y + rowHeight - 5, argb((int) ((selected ? 154 : 96) * progress), bg));
-            graphics.fill(left + 10, y, left + 12, y + rowHeight - 5, argb((int) ((selected ? 220 : 70) * progress), 0xFFD46A));
-            graphics.drawString(font, category.name(), left + 18, y + 8, argb((int) (selected ? 240 : 200), selected ? 0xFFD46A : 0xEDEDED), false);
-            categoryAreas.add(new CategoryArea(category.categoryId(), left + 10, y, categoryWidth - 20, rowHeight - 5));
-            y += rowHeight;
+            keepCategoryVisible = false;
         }
+        int rowRight = categoryLayout.hasScrollbar() ? categoryLayout.trackLeft() - 4 : left + categoryWidth - 10;
+        graphics.enableScissor(categoryLayout.left(), top, categoryLayout.right(), bottom);
+        int end = Math.min(packet.categories().size(), categoryScroll + categoryLayout.visibleRows());
+        for (int index = categoryScroll; index < end; index++) {
+            ChronicleEngineNetwork.ShopCategoryLine category = packet.categories().get(index);
+            int y = top + (index - categoryScroll) * rowHeight;
+            boolean selected = category.categoryId().equals(selectedCategory);
+            boolean hovered = mouseX >= left + 10 && mouseX < rowRight && mouseY >= y && mouseY < y + rowHeight - 5;
+            ChronicleEngineUi.row(graphics, left + 10, y, rowRight, y + rowHeight - 5, selected, hovered,
+                    selected ? ChronicleEngineUi.GOLD : ChronicleEngineUi.BLUE, progress);
+            graphics.drawString(font, trimToWidth(category.name().getString(), Math.max(1, rowRight - left - 22)),
+                    left + 18, y + (rowHeight - 5 - font.lineHeight) / 2,
+                    argb((int) ((selected ? 240 : 200) * progress), selected ? 0xE3B880 : 0xF2F6F5), false);
+            categoryAreas.add(new CategoryArea(category.categoryId(), category.name(), left + 10, y, rowRight - left - 10, rowHeight - 5));
+        }
+        if (categoryLayout.hasScrollbar()) {
+            int trackLeft = categoryLayout.trackLeft();
+            int thumbTop = categoryLayout.thumbTop(categoryScroll);
+            boolean highlighted = draggingCategoryScrollbar || categoryLayout.overTrack(mouseX, mouseY);
+            graphics.fill(trackLeft, top, categoryLayout.right(), top + categoryLayout.trackHeight(), argb((int) (128 * progress), 0x28313E));
+            graphics.fill(trackLeft + 1, thumbTop, categoryLayout.right() - 1, thumbTop + categoryLayout.thumbHeight(),
+                    argb((int) ((highlighted ? 245 : 185) * progress), highlighted ? 0xFFE4A0 : 0xE3B880));
+        }
+        graphics.disableScissor();
     }
 
     private void renderEntries(GuiGraphics graphics, int mouseX, int mouseY, float progress, int left, int top, int right, int bottom) {
+        entryViewport = new Viewport(left, top, right - 8, bottom);
         buyAreas.clear();
         itemAreas.clear();
         idAreas.clear();
@@ -158,9 +246,8 @@ public class ChronicleEngineShopScreen extends Screen {
             int y = top + i * rowHeight + (int) ((1.0F - rowProgress) * 8.0F);
             int rowAlpha = (int) (progress * rowProgress * 255.0F);
             boolean hovered = mouseX >= left && mouseX <= right - 8 && mouseY >= y && mouseY <= y + rowHeight - 3;
-            graphics.fill(left, y, right - 8, y + rowHeight - 3, argb(Math.min(rowAlpha, hovered ? 126 : 90), hovered ? 0x1E242D : 0x101318));
-            graphics.fill(left, y, left + 2, y + rowHeight - 3, argb(Math.min(rowAlpha, hovered ? 210 : 76), 0xFFD46A));
-
+            ChronicleEngineUi.row(graphics, left, y, right - 8, y + rowHeight - 3, false, hovered,
+                    hovered ? ChronicleEngineUi.GOLD : ChronicleEngineUi.BLUE, progress * rowProgress);
             int iconX = left + 11;
             int iconY = y + (rowHeight - 16) / 2 - 1;
             int shownItems = Math.min(3, entry.rewardItems().size());
@@ -176,7 +263,7 @@ public class ChronicleEngineShopScreen extends Screen {
                 int dotX = x + 12;
                 int dotY = iconY - 4;
                 boolean dotHovered = mouseX >= dotX && mouseX <= dotX + 6 && mouseY >= dotY && mouseY <= dotY + 6;
-                graphics.fill(dotX, dotY, dotX + 6, dotY + 6, argb(Math.min(rowAlpha, dotHovered ? 230 : 145), dotHovered ? 0xFFD46A : 0x59616C));
+                graphics.fill(dotX, dotY, dotX + 6, dotY + 6, argb(Math.min(rowAlpha, dotHovered ? 230 : 145), dotHovered ? 0xE3B880 : 0x59616C));
                 graphics.fill(dotX + 2, dotY + 2, dotX + 4, dotY + 4, argb(Math.min(rowAlpha, 245), 0x0A0C0F));
                 String shownId = item.enchantmentId().isBlank()
                         ? item.itemId() + (item.nbt().isBlank() ? "" : item.nbt())
@@ -198,19 +285,30 @@ public class ChronicleEngineShopScreen extends Screen {
             int nameWidth = Math.max(48, buttonX - nameX - 8);
             graphics.drawString(font, trimToWidth(itemName.getString(), nameWidth), nameX, y + 4, argb(Math.min(rowAlpha, 235), 0xEFEFEF), false);
             Component cost = Component.translatable("screen.chronicle_engine.shop.cost", trim(describeItems(entry.costItems(), entry.costs()), compactLayout() ? 29 : 42));
-            graphics.drawString(font, trimToWidth(cost.getString(), nameWidth), nameX, y + 18, argb(Math.min(rowAlpha, 196), 0xFFD46A), false);
+            graphics.drawString(font, trimToWidth(cost.getString(), nameWidth), nameX, y + 18, argb(Math.min(rowAlpha, 196), 0xE3B880), false);
             boolean buttonHovered = mouseX >= buttonX && mouseX <= buttonX + buttonWidth && mouseY >= buttonY && mouseY <= buttonY + buttonHeight;
-            graphics.fill(buttonX, buttonY, buttonX + buttonWidth, buttonY + buttonHeight, argb(Math.min(rowAlpha, 145), buttonHovered ? 0x353B45 : 0x20242B));
-            graphics.drawString(font, Component.translatable("screen.chronicle_engine.shop.buy"), buttonX + (compactLayout() ? 7 : 11), buttonY + (compactLayout() ? 5 : 7), argb(Math.min(rowAlpha, 230), buttonHovered ? 0xFFD46A : 0xEDEDED), false);
+            ChronicleEngineUi.row(graphics, buttonX, buttonY, buttonX + buttonWidth, buttonY + buttonHeight,
+                    true, buttonHovered, ChronicleEngineUi.GOLD, progress * rowProgress);
+            Component buy = Component.translatable("screen.chronicle_engine.shop.buy");
+            graphics.drawString(font, buy, buttonX + (buttonWidth - font.width(buy)) / 2, buttonY + (compactLayout() ? 5 : 7), argb(Math.min(rowAlpha, 230), buttonHovered ? 0xE3B880 : 0xF2F6F5), false);
             buyAreas.add(new BuyArea(entry.entryId(), buttonX, buttonY, buttonWidth, buttonHeight));
         }
 
         if (entries.size() > visibleRows) {
-            graphics.drawString(font, (scroll + 1) + " / " + Math.max(1, entries.size() - visibleRows + 1), right - 54, bottom + 10, argb((int) (160 * progress), 0xB0B0B0), false);
+            ChronicleEngineUi.scrollbar(graphics, right - 5, top, visibleRows * rowHeight, entries.size() * rowHeight,
+                    scroll * rowHeight, ChronicleEngineUi.GOLD);
+            String range = (scroll + 1) + " - " + Math.min(entries.size(), scroll + visibleRows) + " / " + entries.size();
+            graphics.drawString(font, range, right - font.width(range) - 12, bottom + 10, ChronicleEngineUi.MUTED, false);
         }
     }
 
     private void renderHoveredTooltip(GuiGraphics graphics, int mouseX, int mouseY) {
+        for (CategoryArea area : categoryAreas) {
+            if (area.contains(mouseX, mouseY) && font.width(area.name()) > area.width() - 12) {
+                graphics.renderTooltip(font, area.name(), mouseX, mouseY);
+                return;
+            }
+        }
         for (IdArea area : idAreas) {
             if (area.contains(mouseX, mouseY)) {
                 graphics.renderTooltip(font, Component.literal(area.itemId()).withStyle(ChatFormatting.GRAY), mouseX, mouseY);
@@ -358,9 +456,15 @@ public class ChronicleEngineShopScreen extends Screen {
         }
     }
 
-    private record CategoryArea(String categoryId, int x, int y, int width, int height) {
+    private record CategoryArea(String categoryId, Component name, int x, int y, int width, int height) {
         boolean contains(double mouseX, double mouseY) {
-            return mouseX >= x && mouseX <= x + width && mouseY >= y && mouseY <= y + height;
+            return mouseX >= x && mouseX < x + width && mouseY >= y && mouseY < y + height;
+        }
+    }
+
+    private record Viewport(int left, int top, int right, int bottom) {
+        boolean contains(double x, double y) {
+            return x >= left && x < right && y >= top && y < bottom;
         }
     }
 

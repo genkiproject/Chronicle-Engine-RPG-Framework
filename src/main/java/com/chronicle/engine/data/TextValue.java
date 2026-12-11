@@ -16,18 +16,26 @@ public record TextValue(String mode, String value) {
         }
         JsonObject object = element.getAsJsonObject();
         String mode = JsonUtil.string(object, "mode", "literal");
-        String value = JsonUtil.string(object, "value", "");
+        String value = "translate".equalsIgnoreCase(mode) || "translatable".equalsIgnoreCase(mode)
+                ? JsonUtil.string(object, "key", JsonUtil.string(object, "value", ""))
+                : JsonUtil.string(object, "value", "");
         return new TextValue(mode, value);
     }
 
     public Component component() {
-        if ("translatable".equalsIgnoreCase(mode)) {
+        if ("translate".equalsIgnoreCase(mode) || "translatable".equalsIgnoreCase(mode)) {
             return Component.translatable(value);
+        }
+        if ("markdown".equalsIgnoreCase(mode) || "rich".equalsIgnoreCase(mode)) {
+            return MarkdownText.parse(value);
         }
         return Component.literal(value);
     }
 
     public String plain() {
+        if ("markdown".equalsIgnoreCase(mode) || "rich".equalsIgnoreCase(mode)) {
+            return MarkdownText.plain(value);
+        }
         return value == null ? "" : value;
     }
 }

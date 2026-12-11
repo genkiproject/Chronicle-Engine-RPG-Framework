@@ -1,7 +1,10 @@
 package com.chronicle.engine.network;
 
+import com.chronicle.engine.data.ChronicleEngineData;
+import com.chronicle.engine.data.QuestGroupSpec.Placement;
 import com.chronicle.engine.ChronicleEngine;
 import com.chronicle.engine.ChronicleEngineDialogueService;
+import com.chronicle.engine.ChronicleEngineEditorService;
 import com.chronicle.engine.ChronicleEngineNpcFocusService;
 import com.chronicle.engine.ChronicleEngineQuestService;
 import com.chronicle.engine.ChronicleEngineShopService;
@@ -23,8 +26,9 @@ import java.util.List;
 import java.util.function.Supplier;
 
 public final class ChronicleEngineNetwork {
-    private static final String PROTOCOL = "7";
+    private static final String PROTOCOL = "13";
     private static int nextId = 0;
+    private static long clientDialogueSessionId;
 
     public static final SimpleChannel CHANNEL = NetworkRegistry.ChannelBuilder
             .named(ChronicleEngine.id("main"))
@@ -55,25 +59,65 @@ public final class ChronicleEngineNetwork {
         CHANNEL.registerMessage(nextId++, OpenTeamsPacket.class, OpenTeamsPacket::encode, OpenTeamsPacket::decode, OpenTeamsPacket::handle);
         CHANNEL.registerMessage(nextId++, OpenTeamsRequestPacket.class, OpenTeamsRequestPacket::encode, OpenTeamsRequestPacket::decode, OpenTeamsRequestPacket::handle);
         CHANNEL.registerMessage(nextId++, TeamActionPacket.class, TeamActionPacket::encode, TeamActionPacket::decode, TeamActionPacket::handle);
+        CHANNEL.registerMessage(nextId++, OpenEditorPacket.class, OpenEditorPacket::encode, OpenEditorPacket::decode, OpenEditorPacket::handle);
+        CHANNEL.registerMessage(nextId++, RequestEditorDocumentPacket.class, RequestEditorDocumentPacket::encode, RequestEditorDocumentPacket::decode, RequestEditorDocumentPacket::handle);
+        CHANNEL.registerMessage(nextId++, EditorDocumentPacket.class, EditorDocumentPacket::encode, EditorDocumentPacket::decode, EditorDocumentPacket::handle);
+        CHANNEL.registerMessage(nextId++, SaveEditorDocumentPacket.class, SaveEditorDocumentPacket::encode, SaveEditorDocumentPacket::decode, SaveEditorDocumentPacket::handle);
+        CHANNEL.registerMessage(nextId++, DeleteEditorDocumentPacket.class, DeleteEditorDocumentPacket::encode, DeleteEditorDocumentPacket::decode, DeleteEditorDocumentPacket::handle);
+        CHANNEL.registerMessage(nextId++, EditorStatusPacket.class, EditorStatusPacket::encode, EditorStatusPacket::decode, EditorStatusPacket::handle);
+        // Append messages so every existing discriminator and payload stays intact.
+        CHANNEL.registerMessage(nextId++, JournalSnapshotPacket.class, JournalSnapshotPacket::encode, JournalSnapshotPacket::decode, JournalSnapshotPacket::handle);
+        CHANNEL.registerMessage(nextId++, OpenJournalFromClientRequestPacket.class, OpenJournalFromClientRequestPacket::encode, OpenJournalFromClientRequestPacket::decode, OpenJournalFromClientRequestPacket::handle);
     }
 
     public static void openDialogue(ServerPlayer player, OpenDialoguePacket packet) {
-        CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), packet);
+        CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), ChronicleEngineDialogueService.beginSession(player, packet));
+    }
+
+    public static void openDialogue(ServerPlayer player, OpenDialoguePacket packet, Component npcContext) {
+        CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), ChronicleEngineDialogueService.beginSession(player, packet, npcContext));
+    }
+
+    public static void openDialogue(ServerPlayer player, OpenDialoguePacket packet, Component npcContext,
+            java.util.Map<String, com.chronicle.engine.ChronicleEngineQuestCursor> questContext) {
+        CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), ChronicleEngineDialogueService.beginSession(player, packet, npcContext, questContext));
     }
 
     public static void openShop(ServerPlayer player, OpenShopPacket packet) {
+        ChronicleEngineDialogueService.end(player);
         CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), packet);
     }
 
     public static void openJournal(ServerPlayer player, OpenJournalPacket packet) {
+        ChronicleEngineDialogueService.end(player);
         CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), packet);
     }
 
+    /** Sends read-only journal data without changing a dialogue session or focus. */
+    public static void sendJournalSnapshot(ServerPlayer player, OpenJournalPacket packet) {
+        CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), new JournalSnapshotPacket(packet));
+    }
+
     public static void openWallet(ServerPlayer player, OpenWalletPacket packet) {
+        ChronicleEngineDialogueService.end(player);
         CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), packet);
     }
 
     public static void openTeams(ServerPlayer player, OpenTeamsPacket packet) {
+        ChronicleEngineDialogueService.end(player);
+        CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), packet);
+    }
+
+    public static void openEditor(ServerPlayer player, OpenEditorPacket packet) {
+        ChronicleEngineDialogueService.end(player);
+        CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), packet);
+    }
+
+    public static void openEditorDocument(ServerPlayer player, EditorDocumentPacket packet) {
+        CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), packet);
+    }
+
+    public static void editorStatus(ServerPlayer player, EditorStatusPacket packet) {
         CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), packet);
     }
 
@@ -86,11 +130,17 @@ public final class ChronicleEngineNetwork {
     }
 
     public static void closeScreen(ServerPlayer player) {
+        ChronicleEngineDialogueService.end(player);
         CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), new CloseScreenPacket());
     }
 
     public static void requestJournal() {
         CHANNEL.sendToServer(new OpenJournalRequestPacket());
+    }
+
+    /** Intentional UI navigation; requestJournal() remains the read-only refresh ABI. */
+    public static void requestJournalOpen() {
+        CHANNEL.sendToServer(new OpenJournalFromClientRequestPacket());
     }
 
     public static void requestWallet() {
@@ -101,8 +151,24 @@ public final class ChronicleEngineNetwork {
         CHANNEL.sendToServer(new OpenTeamsRequestPacket());
     }
 
+    public static void requestEditorDocument(String path) {
+        CHANNEL.sendToServer(new RequestEditorDocumentPacket(path));
+    }
+
+    public static void saveEditorDocument(String path, String content) {
+        CHANNEL.sendToServer(new SaveEditorDocumentPacket(path, content));
+    }
+
+    public static void deleteEditorDocument(String path) {
+        CHANNEL.sendToServer(new DeleteEditorDocumentPacket(path));
+    }
+
     public static void chooseDialogue(String dialogueId, String nodeId, String choiceId) {
-        CHANNEL.sendToServer(new ChooseDialoguePacket(dialogueId, nodeId, choiceId));
+        chooseDialogue(dialogueId, nodeId, choiceId, clientDialogueSessionId);
+    }
+
+    public static void chooseDialogue(String dialogueId, String nodeId, String choiceId, long sessionId) {
+        CHANNEL.sendToServer(new ChooseDialoguePacket(dialogueId, nodeId, choiceId, sessionId));
     }
 
     public static void buyShopEntry(String shopId, String entryId) {
@@ -126,7 +192,11 @@ public final class ChronicleEngineNetwork {
     }
 
     public static void endDialogue() {
-        CHANNEL.sendToServer(new EndDialoguePacket());
+        endDialogue(clientDialogueSessionId);
+    }
+
+    public static void endDialogue(long sessionId) {
+        CHANNEL.sendToServer(new EndDialoguePacket(sessionId));
     }
 
     private static void writeChoice(FriendlyByteBuf buffer, ChoiceLine choice) {
@@ -285,17 +355,17 @@ public final class ChronicleEngineNetwork {
 
     private static void writeJournalQuest(FriendlyByteBuf buffer, ChronicleEngineQuestService.JournalQuest quest) {
         buffer.writeUtf(quest.questId());
-        buffer.writeUtf(quest.title());
-        buffer.writeUtf(quest.description());
+        buffer.writeComponent(quest.title());
+        buffer.writeComponent(quest.description());
         buffer.writeBoolean(quest.active());
         buffer.writeBoolean(quest.completed());
         buffer.writeBoolean(quest.tracked());
         buffer.writeUtf(quest.phaseId());
-        buffer.writeUtf(quest.phaseTitle());
-        buffer.writeUtf(quest.phaseDescription());
+        buffer.writeComponent(quest.phaseTitle());
+        buffer.writeComponent(quest.phaseDescription());
         buffer.writeVarInt(quest.objectives().size());
         for (ChronicleEngineQuestService.JournalObjective objective : quest.objectives()) {
-            buffer.writeUtf(objective.text());
+            buffer.writeComponent(objective.text());
             buffer.writeVarInt(objective.progress());
             buffer.writeVarInt(objective.required());
             buffer.writeUtf(objective.type());
@@ -308,18 +378,18 @@ public final class ChronicleEngineNetwork {
 
     private static ChronicleEngineQuestService.JournalQuest readJournalQuest(FriendlyByteBuf buffer) {
         String questId = buffer.readUtf();
-        String title = buffer.readUtf();
-        String description = buffer.readUtf();
+        Component title = buffer.readComponent();
+        Component description = buffer.readComponent();
         boolean active = buffer.readBoolean();
         boolean completed = buffer.readBoolean();
         boolean tracked = buffer.readBoolean();
         String phaseId = buffer.readUtf();
-        String phaseTitle = buffer.readUtf();
-        String phaseDescription = buffer.readUtf();
+        Component phaseTitle = buffer.readComponent();
+        Component phaseDescription = buffer.readComponent();
         int size = buffer.readVarInt();
         List<ChronicleEngineQuestService.JournalObjective> objectives = new ArrayList<>();
         for (int i = 0; i < size; i++) {
-            objectives.add(new ChronicleEngineQuestService.JournalObjective(buffer.readUtf(), buffer.readVarInt(), buffer.readVarInt(), buffer.readUtf()));
+            objectives.add(new ChronicleEngineQuestService.JournalObjective(buffer.readComponent(), buffer.readVarInt(), buffer.readVarInt(), buffer.readUtf()));
         }
         int nodeSize = buffer.readVarInt();
         List<ChronicleEngineQuestService.JournalNode> nodes = new ArrayList<>();
@@ -331,12 +401,12 @@ public final class ChronicleEngineNetwork {
 
     private static void writeJournalNode(FriendlyByteBuf buffer, ChronicleEngineQuestService.JournalNode node) {
         buffer.writeUtf(node.phaseId());
-        buffer.writeUtf(node.title());
-        buffer.writeUtf(node.description());
+        buffer.writeComponent(node.title());
+        buffer.writeComponent(node.description());
         buffer.writeUtf(node.status());
         buffer.writeVarInt(node.objectives().size());
         for (ChronicleEngineQuestService.JournalObjective objective : node.objectives()) {
-            buffer.writeUtf(objective.text());
+            buffer.writeComponent(objective.text());
             buffer.writeVarInt(objective.progress());
             buffer.writeVarInt(objective.required());
             buffer.writeUtf(objective.type());
@@ -345,13 +415,13 @@ public final class ChronicleEngineNetwork {
 
     private static ChronicleEngineQuestService.JournalNode readJournalNode(FriendlyByteBuf buffer) {
         String phaseId = buffer.readUtf();
-        String title = buffer.readUtf();
-        String description = buffer.readUtf();
+        Component title = buffer.readComponent();
+        Component description = buffer.readComponent();
         String status = buffer.readUtf();
         int size = buffer.readVarInt();
         List<ChronicleEngineQuestService.JournalObjective> objectives = new ArrayList<>();
         for (int i = 0; i < size; i++) {
-            objectives.add(new ChronicleEngineQuestService.JournalObjective(buffer.readUtf(), buffer.readVarInt(), buffer.readVarInt(), buffer.readUtf()));
+            objectives.add(new ChronicleEngineQuestService.JournalObjective(buffer.readComponent(), buffer.readVarInt(), buffer.readVarInt(), buffer.readUtf()));
         }
         return new ChronicleEngineQuestService.JournalNode(phaseId, title, description, status, objectives);
     }
@@ -369,14 +439,14 @@ public final class ChronicleEngineNetwork {
     }
 
     private static void writeTrackerLine(FriendlyByteBuf buffer, TrackerLine line) {
-        buffer.writeUtf(line.text());
+        buffer.writeComponent(line.text());
         buffer.writeVarInt(line.progress());
         buffer.writeVarInt(line.required());
         buffer.writeUtf(line.type());
     }
 
     private static TrackerLine readTrackerLine(FriendlyByteBuf buffer) {
-        return new TrackerLine(buffer.readUtf(), buffer.readVarInt(), buffer.readVarInt(), buffer.readUtf());
+        return new TrackerLine(buffer.readComponent(), buffer.readVarInt(), buffer.readVarInt(), buffer.readUtf());
     }
 
     public record ChoiceLine(String choiceId, Component text) {
@@ -406,13 +476,16 @@ public final class ChronicleEngineNetwork {
     public record MarkerLine(String label, String dimension, int x, int y, int z) {
     }
 
-    public record TrackerLine(String text, int progress, int required, String type) {
+    public record TrackerLine(Component text, int progress, int required, String type) {
     }
 
-    public record TrackerQuest(boolean visible, String questTitle, String phaseTitle, List<TrackerLine> objectives) {
+    public record TrackerQuest(boolean visible, Component questTitle, Component phaseTitle, Component description, List<TrackerLine> objectives) {
         public static TrackerQuest hidden() {
-            return new TrackerQuest(false, "", "", List.of());
+            return new TrackerQuest(false, Component.empty(), Component.empty(), Component.empty(), List.of());
         }
+    }
+
+    public record EditorFileLine(String path, String kind, String id, String title, long modified) {
     }
 
     public record OpenTeamsPacket(List<TeamLine> teams, List<TeamMemberLine> onlinePlayers, List<TeamRequestLine> notifications, boolean serverAdmin, int ownedTeams, int maxOwnedTeams) {
@@ -450,7 +523,11 @@ public final class ChronicleEngineNetwork {
         }
     }
 
-    public record OpenDialoguePacket(String dialogueId, String nodeId, Component npcName, Component text, boolean allowEscClose, List<ChoiceLine> choices) {
+    public record OpenDialoguePacket(String dialogueId, String nodeId, Component npcName, Component text, boolean allowEscClose, List<ChoiceLine> choices, long sessionId) {
+        public OpenDialoguePacket(String dialogueId, String nodeId, Component npcName, Component text, boolean allowEscClose, List<ChoiceLine> choices) {
+            this(dialogueId, nodeId, npcName, text, allowEscClose, choices, 0L);
+        }
+
         public static void encode(OpenDialoguePacket packet, FriendlyByteBuf buffer) {
             buffer.writeUtf(packet.dialogueId);
             buffer.writeUtf(packet.nodeId);
@@ -461,6 +538,7 @@ public final class ChronicleEngineNetwork {
             for (ChoiceLine choice : packet.choices) {
                 writeChoice(buffer, choice);
             }
+            buffer.writeLong(packet.sessionId);
         }
 
         public static OpenDialoguePacket decode(FriendlyByteBuf buffer) {
@@ -474,31 +552,39 @@ public final class ChronicleEngineNetwork {
             for (int i = 0; i < size; i++) {
                 choices.add(readChoice(buffer));
             }
-            return new OpenDialoguePacket(dialogueId, nodeId, npcName, text, allowEscClose, choices);
+            return new OpenDialoguePacket(dialogueId, nodeId, npcName, text, allowEscClose, choices, buffer.readLong());
         }
 
         public static void handle(OpenDialoguePacket packet, Supplier<NetworkEvent.Context> context) {
-            context.get().enqueueWork(() -> DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> () -> ChronicleEngineClient.openDialogue(packet)));
+            context.get().enqueueWork(() -> DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> () -> {
+                clientDialogueSessionId = packet.sessionId();
+                ChronicleEngineClient.openDialogue(packet);
+            }));
             context.get().setPacketHandled(true);
         }
     }
 
-    public record ChooseDialoguePacket(String dialogueId, String nodeId, String choiceId) {
+    public record ChooseDialoguePacket(String dialogueId, String nodeId, String choiceId, long sessionId) {
+        public ChooseDialoguePacket(String dialogueId, String nodeId, String choiceId) {
+            this(dialogueId, nodeId, choiceId, clientDialogueSessionId);
+        }
+
         public static void encode(ChooseDialoguePacket packet, FriendlyByteBuf buffer) {
             buffer.writeUtf(packet.dialogueId);
             buffer.writeUtf(packet.nodeId);
             buffer.writeUtf(packet.choiceId);
+            buffer.writeLong(packet.sessionId);
         }
 
         public static ChooseDialoguePacket decode(FriendlyByteBuf buffer) {
-            return new ChooseDialoguePacket(buffer.readUtf(), buffer.readUtf(), buffer.readUtf());
+            return new ChooseDialoguePacket(buffer.readUtf(), buffer.readUtf(), buffer.readUtf(), buffer.readLong());
         }
 
         public static void handle(ChooseDialoguePacket packet, Supplier<NetworkEvent.Context> context) {
             ServerPlayer player = context.get().getSender();
             context.get().enqueueWork(() -> {
                 if (player != null) {
-                    ChronicleEngineDialogueService.choose(player, packet.dialogueId, packet.nodeId, packet.choiceId);
+                    ChronicleEngineDialogueService.choose(player, packet.dialogueId, packet.nodeId, packet.choiceId, packet.sessionId);
                 }
             });
             context.get().setPacketHandled(true);
@@ -571,21 +657,31 @@ public final class ChronicleEngineNetwork {
         }
     }
 
-    public record OpenJournalPacket(List<ChronicleEngineQuestService.JournalQuest> quests) {
+    public record OpenJournalPacket(List<ChronicleEngineQuestService.JournalQuest> quests,
+                                    java.util.Map<String, Placement> paths) {
+        public OpenJournalPacket(List<ChronicleEngineQuestService.JournalQuest> quests) {
+            this(quests, quests.stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                    ChronicleEngineQuestService.JournalQuest::questId, quest -> ChronicleEngineData.placement(quest.questId()))));
+        }
+
         public static void encode(OpenJournalPacket packet, FriendlyByteBuf buffer) {
             buffer.writeVarInt(packet.quests.size());
             for (ChronicleEngineQuestService.JournalQuest quest : packet.quests) {
                 writeJournalQuest(buffer, quest);
+                packet.paths.get(quest.questId()).write(buffer);
             }
         }
 
         public static OpenJournalPacket decode(FriendlyByteBuf buffer) {
             int size = buffer.readVarInt();
             List<ChronicleEngineQuestService.JournalQuest> quests = new ArrayList<>();
+            java.util.Map<String, Placement> paths = new java.util.HashMap<>();
             for (int i = 0; i < size; i++) {
-                quests.add(readJournalQuest(buffer));
+                var quest = readJournalQuest(buffer);
+                quests.add(quest);
+                paths.put(quest.questId(), Placement.read(buffer));
             }
-            return new OpenJournalPacket(quests);
+            return new OpenJournalPacket(quests, paths);
         }
 
         public static void handle(OpenJournalPacket packet, Supplier<NetworkEvent.Context> context) {
@@ -603,6 +699,42 @@ public final class ChronicleEngineNetwork {
         }
 
         public static void handle(OpenJournalRequestPacket packet, Supplier<NetworkEvent.Context> context) {
+            ServerPlayer player = context.get().getSender();
+            context.get().enqueueWork(() -> {
+                if (player != null) {
+                    ChronicleEngineNetwork.sendJournalSnapshot(player, new OpenJournalPacket(ChronicleEngineQuestService.journal(player)));
+                }
+            });
+            context.get().setPacketHandled(true);
+        }
+    }
+
+    /** The original journal payload, delivered without screen-opening authority. */
+    public record JournalSnapshotPacket(OpenJournalPacket snapshot) {
+        public static void encode(JournalSnapshotPacket packet, FriendlyByteBuf buffer) {
+            OpenJournalPacket.encode(packet.snapshot, buffer);
+        }
+
+        public static JournalSnapshotPacket decode(FriendlyByteBuf buffer) {
+            return new JournalSnapshotPacket(OpenJournalPacket.decode(buffer));
+        }
+
+        public static void handle(JournalSnapshotPacket packet, Supplier<NetworkEvent.Context> context) {
+            context.get().enqueueWork(() -> DistExecutor.unsafeRunWhenOn(Dist.CLIENT,
+                    () -> () -> ChronicleEngineClient.receiveJournalSnapshot(packet.snapshot)));
+            context.get().setPacketHandled(true);
+        }
+    }
+
+    public record OpenJournalFromClientRequestPacket() {
+        public static void encode(OpenJournalFromClientRequestPacket packet, FriendlyByteBuf buffer) {
+        }
+
+        public static OpenJournalFromClientRequestPacket decode(FriendlyByteBuf buffer) {
+            return new OpenJournalFromClientRequestPacket();
+        }
+
+        public static void handle(OpenJournalFromClientRequestPacket packet, Supplier<NetworkEvent.Context> context) {
             ServerPlayer player = context.get().getSender();
             context.get().enqueueWork(() -> {
                 if (player != null) {
@@ -731,7 +863,7 @@ public final class ChronicleEngineNetwork {
             context.get().enqueueWork(() -> {
                 if (player != null) {
                     ChronicleEngineQuestService.offer(player, packet.questId);
-                    ChronicleEngineNetwork.openJournal(player, new OpenJournalPacket(ChronicleEngineQuestService.journal(player)));
+                    ChronicleEngineNetwork.sendJournalSnapshot(player, new OpenJournalPacket(ChronicleEngineQuestService.journal(player)));
                 }
             });
             context.get().setPacketHandled(true);
@@ -766,8 +898,9 @@ public final class ChronicleEngineNetwork {
             buffer.writeVarInt(packet.trackers.size());
             for (TrackerQuest tracker : packet.trackers) {
                 buffer.writeBoolean(tracker.visible());
-                buffer.writeUtf(tracker.questTitle());
-                buffer.writeUtf(tracker.phaseTitle());
+                buffer.writeComponent(tracker.questTitle());
+                buffer.writeComponent(tracker.phaseTitle());
+                buffer.writeComponent(tracker.description());
                 buffer.writeVarInt(tracker.objectives().size());
                 for (TrackerLine line : tracker.objectives()) {
                     writeTrackerLine(buffer, line);
@@ -780,14 +913,15 @@ public final class ChronicleEngineNetwork {
             List<TrackerQuest> trackers = new ArrayList<>();
             for (int i = 0; i < size; i++) {
                 boolean visible = buffer.readBoolean();
-                String questTitle = buffer.readUtf();
-                String phaseTitle = buffer.readUtf();
+                Component questTitle = buffer.readComponent();
+                Component phaseTitle = buffer.readComponent();
+                Component description = buffer.readComponent();
                 int objectiveSize = buffer.readVarInt();
                 List<TrackerLine> objectives = new ArrayList<>();
                 for (int objectiveIndex = 0; objectiveIndex < objectiveSize; objectiveIndex++) {
                     objectives.add(readTrackerLine(buffer));
                 }
-                trackers.add(new TrackerQuest(visible, questTitle, phaseTitle, objectives));
+                trackers.add(new TrackerQuest(visible, questTitle, phaseTitle, description, objectives));
             }
             return new SyncTrackerPacket(trackers);
         }
@@ -812,7 +946,7 @@ public final class ChronicleEngineNetwork {
             context.get().enqueueWork(() -> {
                 if (player != null) {
                     ChronicleEngineQuestService.toggleTracking(player, packet.questId);
-                    ChronicleEngineNetwork.openJournal(player, new OpenJournalPacket(ChronicleEngineQuestService.journal(player)));
+                    ChronicleEngineNetwork.sendJournalSnapshot(player, new OpenJournalPacket(ChronicleEngineQuestService.journal(player)));
                 }
             });
             context.get().setPacketHandled(true);
@@ -833,21 +967,165 @@ public final class ChronicleEngineNetwork {
         }
     }
 
-    public record EndDialoguePacket() {
+    public record EndDialoguePacket(long sessionId) {
+        public EndDialoguePacket() {
+            this(clientDialogueSessionId);
+        }
+
         public static void encode(EndDialoguePacket packet, FriendlyByteBuf buffer) {
+            buffer.writeLong(packet.sessionId);
         }
 
         public static EndDialoguePacket decode(FriendlyByteBuf buffer) {
-            return new EndDialoguePacket();
+            return new EndDialoguePacket(buffer.readLong());
         }
 
         public static void handle(EndDialoguePacket packet, Supplier<NetworkEvent.Context> context) {
             ServerPlayer player = context.get().getSender();
             context.get().enqueueWork(() -> {
                 if (player != null) {
-                    ChronicleEngineNpcFocusService.release(player);
+                    ChronicleEngineDialogueService.end(player, packet.sessionId);
                 }
             });
+            context.get().setPacketHandled(true);
+        }
+    }
+
+    public record QuestChoice(String id, Component title, String owner, Component groupName) {}
+
+    public record OpenEditorPacket(List<EditorFileLine> files, List<QuestChoice> catalog) {
+        public OpenEditorPacket(List<EditorFileLine> files) {
+            this(files, ChronicleEngineData.quests().stream().map(q -> {
+                Placement path = ChronicleEngineData.placement(q.id());
+                String owner = path.group().startsWith("group/") ? path.group().substring(6) : "";
+                return new QuestChoice(q.id(), q.displayName().component(), owner, path.title());
+            }).toList());
+        }
+
+        public static void encode(OpenEditorPacket packet, FriendlyByteBuf buffer) {
+            buffer.writeVarInt(packet.files.size());
+            for (EditorFileLine file : packet.files) {
+                buffer.writeUtf(file.path());
+                buffer.writeUtf(file.kind());
+                buffer.writeUtf(file.id());
+                buffer.writeUtf(file.title());
+                buffer.writeLong(file.modified());
+            }
+            buffer.writeVarInt(packet.catalog.size());
+            for (var choice : packet.catalog) {
+                buffer.writeUtf(choice.id()).writeComponent(choice.title());
+                buffer.writeUtf(choice.owner()).writeComponent(choice.groupName());
+            }
+        }
+
+        public static OpenEditorPacket decode(FriendlyByteBuf buffer) {
+            int size = buffer.readVarInt();
+            List<EditorFileLine> files = new ArrayList<>();
+            for (int i = 0; i < size; i++) {
+                files.add(new EditorFileLine(buffer.readUtf(), buffer.readUtf(), buffer.readUtf(), buffer.readUtf(), buffer.readLong()));
+            }
+            int count = buffer.readVarInt();
+            List<QuestChoice> catalog = new ArrayList<>();
+            for (int i = 0; i < count; i++)
+                catalog.add(new QuestChoice(buffer.readUtf(), buffer.readComponent(), buffer.readUtf(), buffer.readComponent()));
+            return new OpenEditorPacket(files, catalog);
+        }
+
+        public static void handle(OpenEditorPacket packet, Supplier<NetworkEvent.Context> context) {
+            context.get().enqueueWork(() -> DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> () -> ChronicleEngineClient.openEditor(packet)));
+            context.get().setPacketHandled(true);
+        }
+    }
+
+    public record RequestEditorDocumentPacket(String path) {
+        public static void encode(RequestEditorDocumentPacket packet, FriendlyByteBuf buffer) {
+            buffer.writeUtf(packet.path());
+        }
+
+        public static RequestEditorDocumentPacket decode(FriendlyByteBuf buffer) {
+            return new RequestEditorDocumentPacket(buffer.readUtf());
+        }
+
+        public static void handle(RequestEditorDocumentPacket packet, Supplier<NetworkEvent.Context> context) {
+            ServerPlayer player = context.get().getSender();
+            context.get().enqueueWork(() -> {
+                if (player != null) {
+                    ChronicleEngineEditorService.sendDocument(player, packet.path());
+                }
+            });
+            context.get().setPacketHandled(true);
+        }
+    }
+
+    public record EditorDocumentPacket(String path, String content) {
+        public static void encode(EditorDocumentPacket packet, FriendlyByteBuf buffer) {
+            buffer.writeUtf(packet.path());
+            buffer.writeUtf(packet.content(), ChronicleEngineEditorService.MAX_DOCUMENT_LENGTH);
+        }
+
+        public static EditorDocumentPacket decode(FriendlyByteBuf buffer) {
+            return new EditorDocumentPacket(buffer.readUtf(), buffer.readUtf(ChronicleEngineEditorService.MAX_DOCUMENT_LENGTH));
+        }
+
+        public static void handle(EditorDocumentPacket packet, Supplier<NetworkEvent.Context> context) {
+            context.get().enqueueWork(() -> DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> () -> ChronicleEngineClient.openEditorDocument(packet)));
+            context.get().setPacketHandled(true);
+        }
+    }
+
+    public record SaveEditorDocumentPacket(String path, String content) {
+        public static void encode(SaveEditorDocumentPacket packet, FriendlyByteBuf buffer) {
+            buffer.writeUtf(packet.path());
+            buffer.writeUtf(packet.content(), ChronicleEngineEditorService.MAX_DOCUMENT_LENGTH);
+        }
+
+        public static SaveEditorDocumentPacket decode(FriendlyByteBuf buffer) {
+            return new SaveEditorDocumentPacket(buffer.readUtf(), buffer.readUtf(ChronicleEngineEditorService.MAX_DOCUMENT_LENGTH));
+        }
+
+        public static void handle(SaveEditorDocumentPacket packet, Supplier<NetworkEvent.Context> context) {
+            ServerPlayer player = context.get().getSender();
+            context.get().enqueueWork(() -> {
+                if (player != null) {
+                    ChronicleEngineEditorService.saveDocument(player, packet.path(), packet.content());
+                }
+            });
+            context.get().setPacketHandled(true);
+        }
+    }
+
+    public record DeleteEditorDocumentPacket(String path) {
+        public static void encode(DeleteEditorDocumentPacket packet, FriendlyByteBuf buffer) {
+            buffer.writeUtf(packet.path());
+        }
+
+        public static DeleteEditorDocumentPacket decode(FriendlyByteBuf buffer) {
+            return new DeleteEditorDocumentPacket(buffer.readUtf());
+        }
+
+        public static void handle(DeleteEditorDocumentPacket packet, Supplier<NetworkEvent.Context> context) {
+            ServerPlayer player = context.get().getSender();
+            context.get().enqueueWork(() -> {
+                if (player != null) {
+                    ChronicleEngineEditorService.deleteDocument(player, packet.path());
+                }
+            });
+            context.get().setPacketHandled(true);
+        }
+    }
+
+    public record EditorStatusPacket(boolean success, Component message) {
+        public static void encode(EditorStatusPacket packet, FriendlyByteBuf buffer) {
+            buffer.writeBoolean(packet.success());
+            buffer.writeComponent(packet.message());
+        }
+
+        public static EditorStatusPacket decode(FriendlyByteBuf buffer) {
+            return new EditorStatusPacket(buffer.readBoolean(), buffer.readComponent());
+        }
+
+        public static void handle(EditorStatusPacket packet, Supplier<NetworkEvent.Context> context) {
+            context.get().enqueueWork(() -> DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> () -> ChronicleEngineClient.editorStatus(packet)));
             context.get().setPacketHandled(true);
         }
     }

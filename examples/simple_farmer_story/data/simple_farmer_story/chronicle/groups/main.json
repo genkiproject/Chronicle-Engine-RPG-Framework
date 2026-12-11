@@ -1,0 +1,13 @@
+{
+  "id": "simple_farmer_story:main",
+  "displayName": "Main Story",
+  "color": "#FFCF43",
+  "sortOrder": 0,
+  "chapters": [
+    {
+      "id": "village",
+      "displayName": "Chapter 1: Village Watch",
+      "quests": ["simple_farmer_story:kill_zombie"]
+    }
+  ]
+}

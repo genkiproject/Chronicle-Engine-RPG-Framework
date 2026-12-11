@@ -1,7 +1,10 @@
 package com.chronicle.engine;
 
+import com.chronicle.engine.data.ChronicleEngineData;
+import com.chronicle.engine.data.QuestSpec;
 import com.chronicle.engine.network.ChronicleEngineNetwork;
 import net.minecraft.ChatFormatting;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
@@ -14,8 +17,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.WeakHashMap;
 
 public final class ChronicleEngineTeamService {
+    private static final Map<MinecraftServer, Set<PlayerQuest>> PENDING_QUESTS = new WeakHashMap<>();
+
+    private record PlayerQuest(UUID playerId, String questId) {}
+
     private ChronicleEngineTeamService() {
     }
 
@@ -84,19 +92,20 @@ public final class ChronicleEngineTeamService {
         UUID playerId = player.getUUID();
         boolean serverAdmin = isServerAdmin(player);
         ChronicleEngineTeamSavedData.Team team = teamId == null ? null : data.teams().get(teamId);
+        boolean membershipChanged = false;
 
         switch (action) {
             case "CREATE" -> createTeam(player, data);
             case "REQUEST_JOIN" -> {
                 if (team != null) {
-                    requestJoin(player, data, team, serverAdmin);
+                    membershipChanged = requestJoin(player, data, team, serverAdmin);
                 }
             }
             case "APPROVE" -> {
                 if (team != null && targetId != null && canManage(team, playerId, serverAdmin)) {
                     team.pending.remove(targetId);
                     team.blacklist.remove(targetId);
-                    team.members.add(targetId);
+                    membershipChanged = team.members.add(targetId);
                     data.setDirty();
                 }
             }
@@ -168,6 +177,9 @@ public final class ChronicleEngineTeamService {
                 // Ignore unknown client actions from older/newer builds.
             }
         }
+        if (team != null && membershipChanged) {
+            synchronizeTeam(data, team, server);
+        }
         open(player);
     }
 
@@ -179,6 +191,9 @@ public final class ChronicleEngineTeamService {
         ChronicleEngineTeamSavedData data = ChronicleEngineTeamSavedData.get(server);
         UUID attackerId = attacker.getUUID();
         UUID victimId = victim.getUUID();
+        if (attackerId.equals(victimId)) {
+            return false;
+        }
         for (ChronicleEngineTeamSavedData.Team team : data.teams().values()) {
             if (!team.friendlyFire && team.members.contains(attackerId) && team.members.contains(victimId)) {
                 return true;
@@ -193,15 +208,248 @@ public final class ChronicleEngineTeamService {
         }
     }
 
+    public static boolean canParticipateInQuest(ServerPlayer player, QuestSpec quest) {
+        return quest != null && ChronicleEngineConditions.matchesPlayerPersistedConditions(player, quest.unlockConditions());
+    }
+
     public static void propagateObjective(ServerPlayer source, String type, String targetId, int amount) {
         for (ServerPlayer member : onlineTeamMembersForQuestSync(source)) {
             ChronicleEngineQuestService.notifyObjectiveFromTeam(member, type, targetId, amount);
         }
     }
 
+    public static void propagateObjectiveForQuest(ServerPlayer source, String questId, String phaseId, String type, String targetId, int amount) {
+        QuestSpec quest = ChronicleEngineData.quest(questId);
+        if (quest == null || !quest.teamSync() || !canParticipateInQuest(source, quest)) {
+            return;
+        }
+        for (ServerPlayer member : onlineTeamMembersForQuestSync(source)) {
+            ChronicleEngineQuestService.notifyObjectiveForQuestFromTeam(member, questId, phaseId, type, targetId, amount);
+        }
+    }
+
     public static void propagateAdvancement(ServerPlayer source, String advancementId) {
         for (ServerPlayer member : onlineTeamMembersForQuestSync(source)) {
             ChronicleEngineQuestService.notifyAdvancementFromTeam(member, advancementId);
+        }
+    }
+
+    public static void propagateAdvancementForQuest(ServerPlayer source, String questId, String phaseId, String advancementId) {
+        QuestSpec quest = ChronicleEngineData.quest(questId);
+        if (quest == null || !quest.teamSync() || !canParticipateInQuest(source, quest)) {
+            return;
+        }
+        for (ServerPlayer member : onlineTeamMembersForQuestSync(source)) {
+            ChronicleEngineQuestService.notifyAdvancementForQuestFromTeam(member, questId, phaseId, advancementId);
+        }
+    }
+
+    /**
+     * Publishes one team quest after its normal reward and transition logic has run.
+     * The shared snapshot repairs online members that missed the original event.
+     */
+    public static void publishQuestState(ServerPlayer source, String questId) {
+        MinecraftServer server = source.getServer();
+        QuestSpec quest = ChronicleEngineData.quest(questId);
+        if (server == null || quest == null || !quest.teamSync() || !canParticipateInQuest(source, quest)) {
+            return;
+        }
+        ChronicleEngineTeamSavedData data = ChronicleEngineTeamSavedData.get(server);
+        Set<ServerPlayer> changedPlayers = new LinkedHashSet<>();
+        for (ChronicleEngineTeamSavedData.Team team : data.teams().values()) {
+            if (team.members.contains(source.getUUID())) {
+                reconcileQuest(data, team, quest, server, source.getUUID(), changedPlayers);
+            }
+        }
+        refreshQuestUi(changedPlayers);
+    }
+
+    /** Retry on the server END tick, after rewards and nested objective callbacks settle. */
+    public static void flushPendingQuestStates(MinecraftServer server) {
+        Set<PlayerQuest> pending = PENDING_QUESTS.remove(server);
+        if (pending == null || pending.isEmpty()) return;
+        ChronicleEngineTeamSavedData data = ChronicleEngineTeamSavedData.get(server);
+        Set<ServerPlayer> changedPlayers = new LinkedHashSet<>();
+        for (PlayerQuest entry : pending) {
+            QuestSpec quest = ChronicleEngineData.quest(entry.questId());
+            if (quest == null || !quest.teamSync()) continue;
+            for (ChronicleEngineTeamSavedData.Team team : data.teams().values()) {
+                if (team.members.contains(entry.playerId())) {
+                    reconcileQuest(data, team, quest, server, entry.playerId(), changedPlayers);
+                }
+            }
+        }
+        refreshQuestUi(changedPlayers);
+    }
+
+    /** Reconciles persistent team quest snapshots after login or dimension travel. */
+    public static void synchronizePlayer(ServerPlayer player) {
+        MinecraftServer server = player.getServer();
+        if (server == null) {
+            return;
+        }
+        ChronicleEngineTeamSavedData data = ChronicleEngineTeamSavedData.get(server);
+        Set<ServerPlayer> changedPlayers = new LinkedHashSet<>();
+        for (ChronicleEngineTeamSavedData.Team team : data.teams().values()) {
+            if (team.members.contains(player.getUUID())) {
+                reconcileTeam(data, team, server, changedPlayers);
+            }
+        }
+        ChronicleEngineQuestService.resumeCompletedPhases(player);
+        refreshQuestUi(changedPlayers);
+        // The client world is rebuilt during dimension travel, so resend even when
+        // the persistent quest state itself did not need repairing.
+        ChronicleEngineQuestService.syncMarkers(player);
+        ChronicleEngineQuestService.syncTracker(player);
+    }
+
+    private static void synchronizeTeam(ChronicleEngineTeamSavedData data, ChronicleEngineTeamSavedData.Team team, MinecraftServer server) {
+        Set<ServerPlayer> changedPlayers = new LinkedHashSet<>();
+        reconcileTeam(data, team, server, changedPlayers);
+        refreshQuestUi(changedPlayers);
+    }
+
+    private static void reconcileTeam(
+            ChronicleEngineTeamSavedData data,
+            ChronicleEngineTeamSavedData.Team team,
+            MinecraftServer server,
+            Set<ServerPlayer> changedPlayers
+    ) {
+        for (QuestSpec quest : ChronicleEngineData.quests()) {
+            if (quest.teamSync()) {
+                reconcileQuest(data, team, quest, server, null, changedPlayers);
+            }
+        }
+    }
+
+    private static void reconcileQuest(
+            ChronicleEngineTeamSavedData data,
+            ChronicleEngineTeamSavedData.Team team,
+            QuestSpec quest,
+            MinecraftServer server,
+            UUID sourceHint,
+            Set<ServerPlayer> changedPlayers
+    ) {
+        // A reward can synchronously publish another player's state before this
+        // player's transition has committed. Never snapshot or overwrite that
+        // intermediate cursor, even when a different teammate is the publisher.
+        for (UUID memberId : team.members) {
+            ServerPlayer member = server.getPlayerList().getPlayer(memberId);
+            if (member != null && ChronicleEngineQuestService.isTransitioning(member, quest.id())) {
+                PENDING_QUESTS.computeIfAbsent(server, ignored -> new LinkedHashSet<>())
+                        .add(new PlayerQuest(sourceHint == null ? memberId : sourceHint, quest.id()));
+                return;
+            }
+        }
+        ChronicleEngineTeamSavedData.SyncedQuest previous = team.syncedQuests.get(quest.id());
+        CompoundTag mergedState = previous == null ? null
+                : ChronicleEngineQuestStateMerge.merge(quest, null, previous.state);
+        CompoundTag mergedFlags = previous == null ? new CompoundTag() : previous.flags.copy();
+        UUID snapshotSource = previous == null ? sourceHint : previous.source;
+
+        // The first explicit publisher establishes a branch only when no shared
+        // snapshot exists. An established branch wins an incomparable tie.
+        Set<UUID> orderedMembers = new LinkedHashSet<>();
+        if (previous == null && sourceHint != null && team.members.contains(sourceHint)) orderedMembers.add(sourceHint);
+        orderedMembers.addAll(team.members);
+        for (UUID memberId : orderedMembers) {
+            ServerPlayer member = server.getPlayerList().getPlayer(memberId);
+            if (member == null || !canParticipateInQuest(member, quest)) {
+                continue;
+            }
+            CompoundTag quests = ChronicleEnginePlayerData.quests(member);
+            if (quests.contains(quest.id())) {
+                CompoundTag candidate = quests.getCompound(quest.id());
+                if (ChronicleEngineQuestStateMerge.meaningful(candidate)) {
+                    CompoundTag selected = ChronicleEngineQuestStateMerge.merge(quest, mergedState, candidate);
+                    if (mergedState == null || !selected.equals(mergedState)) {
+                        mergedState = selected;
+                        snapshotSource = memberId;
+                    }
+                }
+            }
+            mergeFlags(mergedFlags, collectQuestFlags(member, quest));
+        }
+
+        if (!ChronicleEngineQuestStateMerge.meaningful(mergedState)) {
+            return;
+        }
+
+        boolean snapshotChanged = previous == null
+                || !previous.state.equals(mergedState)
+                || !previous.flags.equals(mergedFlags);
+        ChronicleEngineTeamSavedData.SyncedQuest snapshot = previous;
+        if (snapshotChanged) {
+            long revision = ++team.nextQuestRevision;
+            snapshot = new ChronicleEngineTeamSavedData.SyncedQuest(revision, snapshotSource, mergedState, mergedFlags);
+            team.syncedQuests.put(quest.id(), snapshot);
+            data.setDirty();
+        }
+
+        for (UUID memberId : team.members) {
+            ServerPlayer member = server.getPlayerList().getPlayer(memberId);
+            if (member != null && canParticipateInQuest(member, quest) && applySnapshot(member, quest.id(), snapshot)) {
+                changedPlayers.add(member);
+            }
+        }
+    }
+
+    private static boolean applySnapshot(ServerPlayer player, String questId, ChronicleEngineTeamSavedData.SyncedQuest snapshot) {
+        if (ChronicleEngineQuestService.isTransitioning(player, questId)) {
+            PENDING_QUESTS.computeIfAbsent(player.getServer(), ignored -> new LinkedHashSet<>())
+                    .add(new PlayerQuest(player.getUUID(), questId));
+            return false;
+        }
+        CompoundTag quests = ChronicleEnginePlayerData.quests(player);
+        CompoundTag local = quests.contains(questId) ? quests.getCompound(questId) : null;
+        CompoundTag received = ChronicleEngineQuestStateMerge.forRecipient(local, snapshot.state);
+        boolean changed = local == null || !local.equals(received);
+        if (changed) {
+            ChronicleEnginePlayerData.setQuestState(player, questId, received);
+        }
+        for (String flag : snapshot.flags.getAllKeys()) {
+            if (snapshot.flags.getBoolean(flag) && !ChronicleEnginePlayerData.hasFlag(player, flag)) {
+                ChronicleEnginePlayerData.setFlag(player, flag);
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    private static CompoundTag collectQuestFlags(ServerPlayer player, QuestSpec quest) {
+        CompoundTag flags = new CompoundTag();
+        for (String flag : questFlags(quest)) {
+            if (ChronicleEnginePlayerData.hasFlag(player, flag)) {
+                flags.putBoolean(flag, true);
+            }
+        }
+        return flags;
+    }
+
+    private static Set<String> questFlags(QuestSpec quest) {
+        Set<String> result = new LinkedHashSet<>();
+        result.addAll(quest.flagsToSetOnAccept());
+        result.addAll(quest.flagsToSetOnComplete());
+        for (QuestSpec.Phase phase : quest.phases().values()) {
+            result.addAll(phase.flagsToSetOnEnter());
+            result.addAll(phase.flagsToSetOnComplete());
+        }
+        result.removeIf(String::isBlank);
+        return result;
+    }
+
+    private static void mergeFlags(CompoundTag target, CompoundTag source) {
+        for (String key : source.getAllKeys()) {
+            if (source.getBoolean(key)) {
+                target.putBoolean(key, true);
+            }
+        }
+    }
+
+    private static void refreshQuestUi(Set<ServerPlayer> players) {
+        for (ServerPlayer player : players) {
+            ChronicleEngineQuestService.syncMarkers(player);
+            ChronicleEngineQuestService.syncTracker(player);
         }
     }
 
@@ -219,20 +467,22 @@ public final class ChronicleEngineTeamService {
         data.setDirty();
     }
 
-    private static void requestJoin(ServerPlayer player, ChronicleEngineTeamSavedData data, ChronicleEngineTeamSavedData.Team team, boolean serverAdmin) {
+    private static boolean requestJoin(ServerPlayer player, ChronicleEngineTeamSavedData data, ChronicleEngineTeamSavedData.Team team, boolean serverAdmin) {
         UUID playerId = player.getUUID();
         if (team.blacklist.contains(playerId) && !serverAdmin) {
             player.displayClientMessage(Component.translatable("message.chronicle_engine.team.blacklisted").withStyle(ChatFormatting.RED), false);
-            return;
+            return false;
         }
+        boolean joined = false;
         if (serverAdmin) {
-            team.members.add(playerId);
+            joined = team.members.add(playerId);
             team.pending.remove(playerId);
         } else if (!team.members.contains(playerId)) {
             team.pending.add(playerId);
         }
         data.remember(playerId, player.getGameProfile().getName());
         data.setDirty();
+        return joined;
     }
 
     public static List<ServerPlayer> onlineTeamMembersForQuestSync(ServerPlayer source) {

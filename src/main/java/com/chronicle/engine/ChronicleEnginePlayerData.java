@@ -80,6 +80,29 @@ public final class ChronicleEnginePlayerData {
         return quest.getCompound("progress");
     }
 
+    public static void setQuestState(Player player, String questId, CompoundTag state) {
+        quests(player).put(questId, state.copy());
+        rememberQuestSequence(player, questId, state.getLong("phaseSequence"));
+    }
+
+    /** Kept outside quest state so reset/reaccept cannot reuse an old phase cursor. */
+    static long nextQuestSequence(Player player, String questId) {
+        CompoundTag root = root(player);
+        if (!root.contains("questSequences", Tag.TAG_COMPOUND)) root.put("questSequences", new CompoundTag());
+        CompoundTag sequences = root.getCompound("questSequences");
+        long next = Math.max(sequences.getLong(questId), quest(player, questId).getLong("phaseSequence")) + 1;
+        sequences.putLong(questId, next);
+        return next;
+    }
+
+    private static void rememberQuestSequence(Player player, String questId, long sequence) {
+        if (sequence <= 0) return;
+        CompoundTag root = root(player);
+        if (!root.contains("questSequences", Tag.TAG_COMPOUND)) root.put("questSequences", new CompoundTag());
+        CompoundTag sequences = root.getCompound("questSequences");
+        sequences.putLong(questId, Math.max(sequence, sequences.getLong(questId)));
+    }
+
     public static boolean hasTrackingSelection(Player player) {
         return root(player).contains(TRACKED_QUESTS, Tag.TAG_LIST);
     }

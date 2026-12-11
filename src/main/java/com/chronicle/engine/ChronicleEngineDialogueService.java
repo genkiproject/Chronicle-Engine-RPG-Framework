@@ -8,9 +8,19 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.Map;
+import java.util.LinkedHashMap;
 
 public final class ChronicleEngineDialogueService {
+    /** Allows timed story integrations to wait instead of replacing an active conversation. */
+    public static boolean hasOpenSession(ServerPlayer player) {
+        return SESSIONS.current(player.getUUID()) != null;
+    }
+    private static final ChronicleEngineDialogueSessions<Component> SESSIONS = new ChronicleEngineDialogueSessions<>();
+
     private ChronicleEngineDialogueService() {
     }
 
@@ -29,17 +39,33 @@ public final class ChronicleEngineDialogueService {
     }
 
     public static void choose(ServerPlayer player, String dialogueId, String nodeId, String choiceId) {
+        ChronicleEngineDialogueSessions.Session<Component> session = SESSIONS.current(player.getUUID());
+        if (session != null) {
+            choose(player, dialogueId, nodeId, choiceId, session.sessionId());
+        }
+    }
+
+    /** Called by the network with the one-use nonce issued for the visible node. */
+    public static void choose(ServerPlayer player, String dialogueId, String nodeId, String choiceId, long sessionId) {
+        ChronicleEngineDialogueSessions.Session<Component> session = SESSIONS.current(player.getUUID());
+        if (session == null || !session.matches(dialogueId, nodeId, choiceId, sessionId)) {
+            return;
+        }
         if ("__close".equals(choiceId)) {
-            ChronicleEngineNpcFocusService.release(player);
+            end(player);
             ChronicleEngineNetwork.closeScreen(player);
             return;
         }
         DialogueSpec dialogue = ChronicleEngineData.dialogue(dialogueId);
         if (dialogue == null) {
+            end(player);
+            ChronicleEngineNetwork.closeScreen(player);
             return;
         }
         DialogueSpec.Node node = dialogue.nodes().get(nodeId);
         if (node == null) {
+            end(player);
+            ChronicleEngineNetwork.closeScreen(player);
             return;
         }
         DialogueSpec.Choice choice = node.choices().stream()
@@ -47,21 +73,36 @@ public final class ChronicleEngineDialogueService {
                 .findFirst()
                 .orElse(null);
         if (choice == null || !ChronicleEngineConditions.all(player, choice.conditions())) {
+            openNode(player, dialogue, nodeId, session.npcName(), session.questContext());
+            return;
+        }
+        // Consume before commands or rewards, including reentrant commands that
+        // open a different dialogue. A duplicate packet cannot execute twice.
+        if (!SESSIONS.consume(player.getUUID(), dialogueId, nodeId, choiceId, sessionId)) {
             return;
         }
 
-        boolean close = false;
+        boolean close = choice.actions().stream().anyMatch(action -> "close".equals(action.type()));
+        if (close) {
+            // Dismiss the old node before commands/phase rewards can open a new
+            // game UI or another dialogue. Do not send a second close afterwards.
+            ChronicleEngineNetwork.closeScreen(player);
+        }
         boolean openedExternalScreen = false;
+        Map<String, ChronicleEngineQuestCursor> questContext = new LinkedHashMap<>(session.questContext());
         for (DialogueSpec.Action action : choice.actions()) {
             String type = action.type();
             if ("close".equals(type)) {
-                close = true;
                 continue;
             }
             if ("start_quest".equals(type)) {
-                ChronicleEngineQuestService.accept(player, JsonUtil.string(action.raw(), "questId", ""));
+                String questId = JsonUtil.string(action.raw(), "questId", "");
+                if (ChronicleEngineQuestService.accept(player, questId)) {
+                    ChronicleEngineQuestCursor cursor = ChronicleEngineQuestService.dialogueContext(player).get(questId);
+                    if (cursor != null) questContext.put(questId, cursor);
+                }
             } else if ("notify_interact".equals(type)) {
-                ChronicleEngineQuestService.notifyObjective(player, "INTERACT", JsonUtil.string(action.raw(), "targetId", ""), 1);
+                ChronicleEngineQuestService.notifyDialogueObjective(player, questContext, "INTERACT", JsonUtil.string(action.raw(), "targetId", ""), 1);
             } else if ("set_flag".equals(type)) {
                 String flag = JsonUtil.string(action.raw(), "flagName", JsonUtil.string(action.raw(), "flag", ""));
                 ChronicleEnginePlayerData.setFlag(player, flag);
@@ -74,15 +115,52 @@ public final class ChronicleEngineDialogueService {
             }
         }
 
-        if (!choice.nextNodeId().isBlank() && !close && !openedExternalScreen) {
-            openNode(player, dialogue, choice.nextNodeId(), dialogue.defaultNpc().component());
-        } else if (close && !openedExternalScreen) {
-            ChronicleEngineNpcFocusService.release(player);
+        boolean openedAnotherDialogue = SESSIONS.current(player.getUUID()) != null;
+        if (!choice.nextNodeId().isBlank() && !close && !openedExternalScreen && !openedAnotherDialogue) {
+            openNode(player, dialogue, choice.nextNodeId(), session.npcName(), questContext);
+        } else if (!openedExternalScreen && !openedAnotherDialogue && !close) {
+            end(player);
             ChronicleEngineNetwork.closeScreen(player);
         }
     }
 
+    /** Registers every packet, including dialogues opened directly by other mods. */
+    public static ChronicleEngineNetwork.OpenDialoguePacket beginSession(ServerPlayer player, ChronicleEngineNetwork.OpenDialoguePacket packet) {
+        return beginSession(player, packet, packet.npcName());
+    }
+
+    /** The conversation's NPC context is separate from a node's visible speaker. */
+    public static ChronicleEngineNetwork.OpenDialoguePacket beginSession(ServerPlayer player, ChronicleEngineNetwork.OpenDialoguePacket packet, Component npcContext) {
+        return beginSession(player, packet, npcContext, ChronicleEngineQuestService.dialogueContext(player));
+    }
+
+    public static ChronicleEngineNetwork.OpenDialoguePacket beginSession(ServerPlayer player, ChronicleEngineNetwork.OpenDialoguePacket packet,
+            Component npcContext, Map<String, ChronicleEngineQuestCursor> questContext) {
+        Set<String> choices = new HashSet<>();
+        for (ChronicleEngineNetwork.ChoiceLine choice : packet.choices()) {
+            choices.add(choice.choiceId());
+        }
+        ChronicleEngineDialogueSessions.Session<Component> session = SESSIONS.open(player.getUUID(), packet.dialogueId(), packet.nodeId(), npcContext, choices, questContext);
+        return new ChronicleEngineNetwork.OpenDialoguePacket(packet.dialogueId(), packet.nodeId(), packet.npcName(), packet.text(), packet.allowEscClose(), packet.choices(), session.sessionId());
+    }
+
+    public static void end(ServerPlayer player) {
+        SESSIONS.end(player.getUUID());
+        ChronicleEngineNpcFocusService.release(player);
+    }
+
+    public static void end(ServerPlayer player, long sessionId) {
+        if (SESSIONS.end(player.getUUID(), sessionId)) {
+            ChronicleEngineNpcFocusService.release(player);
+        }
+    }
+
     private static void openNode(ServerPlayer player, DialogueSpec dialogue, String nodeId, Component npcName) {
+        openNode(player, dialogue, nodeId, npcName, ChronicleEngineQuestService.dialogueContext(player));
+    }
+
+    private static void openNode(ServerPlayer player, DialogueSpec dialogue, String nodeId, Component npcName,
+            Map<String, ChronicleEngineQuestCursor> questContext) {
         DialogueSpec.Node node = dialogue.nodes().get(nodeId);
         if (node == null) {
             return;
@@ -105,7 +183,9 @@ public final class ChronicleEngineDialogueService {
         if (choices.isEmpty()) {
             choices.add(new ChronicleEngineNetwork.ChoiceLine("__close", Component.translatable("screen.chronicle_engine.dialogue.close")));
         }
-        ChronicleEngineNetwork.openDialogue(player, new ChronicleEngineNetwork.OpenDialoguePacket(dialogue.id(), node.nodeId(), npcName, text, dialogue.allowEscClose(), choices));
+        Component speaker = node.speaker() == null || node.speaker().plain().isBlank() ? npcName : node.speaker().component();
+        ChronicleEngineNetwork.openDialogue(player, new ChronicleEngineNetwork.OpenDialoguePacket(dialogue.id(), node.nodeId(), speaker, text, dialogue.allowEscClose(), choices), npcName, questContext);
     }
+
 }
 

@@ -11,12 +11,16 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
+import net.minecraftforge.event.entity.living.LivingAttackEvent;
 import net.minecraftforge.event.entity.living.LivingDamageEvent;
+import net.minecraftforge.event.entity.living.LivingHurtEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.living.LivingDeathEvent;
 import net.minecraftforge.event.entity.player.AdvancementEvent;
+import net.minecraftforge.event.entity.player.AttackEntityEvent;
 import net.minecraftforge.event.entity.player.PlayerEvent;
 import net.minecraftforge.event.entity.player.PlayerInteractEvent;
+import net.minecraftforge.eventbus.api.EventPriority;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 
 import java.util.LinkedHashSet;
@@ -30,6 +34,26 @@ public final class ChronicleEngineCommonEvents {
     private static final float MIN_CREDIT_DAMAGE = 1.0F;
 
     private ChronicleEngineCommonEvents() {
+    }
+
+    /** Query for entity mods whose own interaction should yield to a CERF binding. */
+    public static boolean hasNpcDialogueBinding(ServerPlayer player, Entity target) {
+        String entityType = EntityType.getKey(target.getType()).toString();
+        for (NpcSpec spec : ChronicleEngineData.npcsForEntityType(entityType)) {
+            if (player.distanceToSqr(target) > spec.dialogueDistance() * spec.dialogueDistance()) {
+                continue;
+            }
+            for (NpcSpec.Binding binding : spec.bindings()) {
+                if (!ChronicleEngineConditions.test(player, target, binding.condition())) {
+                    continue;
+                }
+                var dialogue = ChronicleEngineData.dialogue(resolveDialogueId(target, binding));
+                if (dialogue != null && dialogue.startNode() != null) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     @SubscribeEvent
@@ -50,7 +74,8 @@ public final class ChronicleEngineCommonEvents {
             }
             for (NpcSpec.Binding binding : spec.bindings()) {
                 String dialogueId = resolveDialogueId(target, binding);
-                if (dialogueId.isBlank()) {
+                var dialogue = ChronicleEngineData.dialogue(dialogueId);
+                if (dialogueId.isBlank() || dialogue == null || dialogue.startNode() == null) {
                     continue;
                 }
                 if (!ChronicleEngineConditions.test(player, target, binding.condition())) {
@@ -70,14 +95,55 @@ public final class ChronicleEngineCommonEvents {
         }
     }
 
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    public static void onPlayerAttackEntity(AttackEntityEvent event) {
+        if (!(event.getEntity() instanceof ServerPlayer attacker)
+                || !(event.getTarget() instanceof ServerPlayer target)
+                || !ChronicleEngineTeamService.shouldBlockFriendlyFire(attacker, target)) {
+            return;
+        }
+        // Cancel before Player#attack invokes hurt, enchantments, knockback, or hit animation.
+        event.setCanceled(true);
+    }
+
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    public static void onLivingAttack(LivingAttackEvent event) {
+        if (event.getEntity().level().isClientSide()
+                || !(event.getEntity() instanceof ServerPlayer target)) {
+            return;
+        }
+        ServerPlayer attacker = sourcePlayer(event.getSource());
+        if (attacker != null && ChronicleEngineTeamService.shouldBlockFriendlyFire(attacker, target)) {
+            // Also catches arrows, magic, sweeping attacks, and modded damage paths.
+            event.setCanceled(true);
+        }
+    }
+
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    public static void onLivingHurt(LivingHurtEvent event) {
+        if (event.getEntity().level().isClientSide()
+                || !(event.getEntity() instanceof ServerPlayer target)) {
+            return;
+        }
+        ServerPlayer attacker = sourcePlayer(event.getSource());
+        if (attacker != null && ChronicleEngineTeamService.shouldBlockFriendlyFire(attacker, target)) {
+            // Safety net for modded attacks that enter after AttackEntityEvent.
+            event.setAmount(0.0F);
+            event.setCanceled(true);
+        }
+    }
+
     @SubscribeEvent
     public static void onLivingDamage(LivingDamageEvent event) {
         ServerPlayer player = sourcePlayer(event.getSource());
-        if (player == null || event.getAmount() < MIN_CREDIT_DAMAGE || event.getEntity().level().isClientSide()) {
+        if (player == null || event.getEntity().level().isClientSide()) {
             return;
         }
         if (event.getEntity() instanceof ServerPlayer targetPlayer && ChronicleEngineTeamService.shouldBlockFriendlyFire(player, targetPlayer)) {
             event.setAmount(0.0F);
+            return;
+        }
+        if (event.getAmount() < MIN_CREDIT_DAMAGE) {
             return;
         }
         LivingEntity target = event.getEntity();
@@ -100,9 +166,7 @@ public final class ChronicleEngineCommonEvents {
         }
         String entityType = EntityType.getKey(event.getEntity().getType()).toString();
         Set<ServerPlayer> players = creditedPlayers(event.getEntity(), event.getSource());
-        for (ServerPlayer player : players) {
-            ChronicleEngineQuestService.notifyObjective(player, "KILL", entityType, 1);
-        }
+        ChronicleEngineQuestService.notifyKillObjectives(players, entityType);
     }
 
     @SubscribeEvent
@@ -119,7 +183,11 @@ public final class ChronicleEngineCommonEvents {
         }
         if (event.player instanceof ServerPlayer player) {
             ChronicleEngineNpcFocusService.tick(player);
+            if (event.player.tickCount % 5 == 0) {
+                ChronicleEngineQuestService.updateAcquiredItems(player);
+            }
             if (event.player.tickCount % 20 == 0) {
+                ChronicleEngineItems.deliverPendingRewards((ServerPlayer) event.player);
                 ChronicleEngineQuestService.updateCollectedItems(player);
                 ChronicleEngineQuestService.updateAdvancementObjectives(player);
             }
@@ -127,22 +195,41 @@ public final class ChronicleEngineCommonEvents {
     }
 
     @SubscribeEvent
+    public static void onServerTick(TickEvent.ServerTickEvent event) {
+        if (event.phase == TickEvent.Phase.END) {
+            ChronicleEngineTeamService.flushPendingQuestStates(event.getServer());
+            ChronicleEngineQuestService.flushPendingUi(event.getServer());
+        }
+    }
+
+    @SubscribeEvent
     public static void onPlayerLoggedIn(PlayerEvent.PlayerLoggedInEvent event) {
         if (event.getEntity() instanceof ServerPlayer player) {
-            ChronicleEngineQuestService.syncMarkers(player);
-            ChronicleEngineQuestService.syncTracker(player);
+            player.getServer().execute(() -> ChronicleEngineTeamService.synchronizePlayer(player));
+        }
+    }
+
+    @SubscribeEvent
+    public static void onPlayerChangedDimension(PlayerEvent.PlayerChangedDimensionEvent event) {
+        if (event.getEntity() instanceof ServerPlayer player && player.getServer() != null) {
+            ChronicleEngineDialogueService.end(player);
+            player.getServer().execute(() -> ChronicleEngineTeamService.synchronizePlayer(player));
         }
     }
 
     @SubscribeEvent
     public static void onPlayerClone(PlayerEvent.Clone event) {
         ChronicleEnginePlayerData.copyOnClone(event.getOriginal(), event.getEntity());
+        if (event.getEntity() instanceof ServerPlayer player && player.getServer() != null) {
+            ChronicleEngineDialogueService.end(player);
+            player.getServer().execute(() -> ChronicleEngineTeamService.synchronizePlayer(player));
+        }
     }
 
     @SubscribeEvent
     public static void onPlayerLoggedOut(PlayerEvent.PlayerLoggedOutEvent event) {
         if (event.getEntity() instanceof ServerPlayer player) {
-            ChronicleEngineNpcFocusService.release(player);
+            ChronicleEngineDialogueService.end(player);
         }
     }
 
