@@ -43,12 +43,17 @@ public final class ChronicleEngineUi {
     }
 
     public static void renderFrame(GuiGraphics g, int l, int t, int r, int b, int headerHeight, float p) {
+        renderFrame(g, l, t, r, b, headerHeight, p, 1.0F);
+    }
+
+    public static void renderFrame(GuiGraphics g, int l, int t, int r, int b, int headerHeight, float p, float opacity) {
+        float backdrop = p * opacity;
         int glow = t + (b - t) * 2 / 5;
-        g.fillGradient(l, t, r, glow, argb((int)(214 * p), 0x121C36), argb((int)(190 * p), 0x2F4069));
-        g.fillGradient(l, glow, r, b, argb((int)(190 * p), 0x2F4069), argb((int)(230 * p), 0x0B132A));
+        g.fillGradient(l, t, r, glow, argb((int)(214 * backdrop), 0x121C36), argb((int)(190 * backdrop), 0x2F4069));
+        g.fillGradient(l, glow, r, b, argb((int)(190 * backdrop), 0x2F4069), argb((int)(230 * backdrop), 0x0B132A));
         g.renderOutline(l, t, r - l, b - t, argb((int)(138 * p), 0x6A83A8));
         if (headerHeight > 0) {
-            g.fillGradient(l, t, r, t + headerHeight, argb((int)(185 * p), 0x40547C), argb((int)(170 * p), 0x233053));
+            g.fillGradient(l, t, r, t + headerHeight, argb((int)(185 * backdrop), 0x40547C), argb((int)(170 * backdrop), 0x233053));
             g.fill(l, t + headerHeight, r, t + headerHeight + 1, argb((int)(156 * p), 0x879EBD));
             g.fill(l, t + headerHeight, l + (int)((r - l) * .18F * p), t + headerHeight + 1, argb(224, GOLD));
         }

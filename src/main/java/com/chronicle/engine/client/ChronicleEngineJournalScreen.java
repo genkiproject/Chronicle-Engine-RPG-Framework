@@ -120,16 +120,17 @@ public final class ChronicleEngineJournalScreen extends Screen {
     @Override
     public void render(GuiGraphics g, int mx, int my, float partialTick) {
         float p = openProgress(openedAt, 215);
-        left = Math.max(6, (width - 760) / 2);
-        top = Math.max(6, (height - 450) / 2);
-        right = width - left;
-        bottom = height - top;
+        int panelWidth = Math.min(760, width * 82 / 100);
+        int panelHeight = Math.min(450, height * 80 / 100);
+        left = (width - panelWidth) / 2;
+        top = (height - panelHeight) / 2;
+        right = left + panelWidth;
+        bottom = top + panelHeight;
         divider = left + (right - left) * 41 / 100;
         start = top + 29;
         end = bottom - 6;
         actions.clear();
-        renderBackdrop(g, width, height, p);
-        renderFrame(g, left, top, right, bottom, 23, p);
+        renderFrame(g, left, top, right, bottom, 23, p, 0.66F);
         g.drawString(font, title, left + 10, top + 8, GOLD, false);
         button(g, right - 116, top + 4, 52, tr("team"), mx, my, BLUE, ChronicleEngineNetwork::requestTeams);
         button(g, right - 60, top + 4, 54, tr("wallet"), mx, my, GOLD, ChronicleEngineNetwork::requestWallet);
@@ -309,7 +310,7 @@ public final class ChronicleEngineJournalScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double x, double y, double delta) {
-        if (quest == null) return false;
+        if (quest == null || x < left || x >= right || y < start || y >= end) return false;
         if (x < divider) treeScroll -= (int)(delta * STEP * 2);
         else detailScroll -= (int)(delta * 22);
         return true;
